@@ -464,20 +464,51 @@ func (s *server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-// handleReady reports ingestion readiness (R11): store reachable plus
-// per-source last poll/success/failure. 503 only when the store is down.
+// handleReady reports ingestion readiness and freshness (R11).
+//
+// Status semantics: "ready" (200) only when the store is reachable AND
+// ingestion is fresh (at least one enabled source succeeded within 2x
+// its interval, or still in startup grace). "degraded" (503) when the
+// store works but every enabled source is stale. "not_ready" (503)
+// when the store is down.
+//
+// Detailed diagnostics (per-source errors, freshness) are protected:
+// they require the API key when one is configured; without a key they
+// are loopback-only. Unauthenticated remote callers get status only.
 func (s *server) handleReady(w http.ResponseWriter, r *http.Request) {
+	detail := s.diagnosticsAllowed(r)
 	if err := s.store.Ping(r.Context()); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"status": "not_ready", "store": "unavailable",
-		})
+		body := map[string]any{"status": "not_ready"}
+		if detail {
+			body["store"] = "unavailable"
+		}
+		writeJSON(w, http.StatusServiceUnavailable, body)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "ready",
-		"store":   "ok",
-		"sources": s.engine.Health(),
-	})
+	freshness := s.engine.Freshness()
+	status := "ready"
+	code := http.StatusOK
+	if !freshness.Ready {
+		status = "degraded"
+		code = http.StatusServiceUnavailable
+	}
+	body := map[string]any{"status": status}
+	if detail {
+		body["store"] = "ok"
+		body["freshness"] = freshness
+		body["sources"] = s.engine.Health()
+	}
+	writeJSON(w, code, body)
+}
+
+// diagnosticsAllowed gates detailed operational diagnostics.
+func (s *server) diagnosticsAllowed(r *http.Request) bool {
+	if s.apiKey != "" {
+		return subtle.ConstantTimeCompare(
+			[]byte(r.Header.Get("X-API-Key")), []byte(s.apiKey)) == 1
+	}
+	ip := net.ParseIP(s.clientIP(r))
+	return ip != nil && ip.IsLoopback()
 }
 
 // writeDeadlineMiddleware bounds every non-stream response write (R04).

@@ -182,6 +182,10 @@ func (r RawItem) Signal() Signal {
 	if sig.PublishedAt.IsZero() {
 		sig.PublishedAt = sig.FetchedAt
 		sig.PublishedAtEstimated = true
+	} else if sig.PublishedAt.After(sig.FetchedAt.Add(15 * time.Minute)) {
+		// Publisher clock skew / scheduled post: preserve the stated
+		// time but mark it uncertain rather than trusting it silently.
+		sig.PublishedAtEstimated = true
 	}
 	return sig.Normalize()
 }

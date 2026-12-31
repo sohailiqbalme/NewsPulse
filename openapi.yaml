@@ -56,11 +56,11 @@ paths:
     get:
       tags: [system]
       operationId: getReady
-      summary: Readiness probe with per-source ingestion health (no auth)
+      summary: Readiness + ingestion freshness; detail requires API key (or loopback when no key set)
       security: []
       responses:
         "200":
-          description: Store reachable; sources report last poll/success/failure
+          description: Ready — store reachable and ingestion fresh. Detailed freshness/sources only for authorized callers; others get status only.
           content:
             application/json:
               schema:
@@ -82,7 +82,14 @@ paths:
                         last_error: { type: string }
                         consecutive_failures: { type: integer }
         "503":
-          $ref: "#/components/responses/ServiceUnavailable"
+          description: Degraded (all enabled sources stale) or not_ready (store down)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, example: degraded }
   /v1/signals:
     get:
       tags: [signals]

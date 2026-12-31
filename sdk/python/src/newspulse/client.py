@@ -22,9 +22,11 @@ Example::
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import queue
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -305,14 +307,56 @@ class NewsPulseClient:
         return Signal.from_dict(payload)
 
     def stream_signals(
-        self, *, last_event_id: Optional[str] = None
+        self,
+        *,
+        last_event_id: Optional[str] = None,
+        auto_reconnect: bool = True,
+        max_retries: Optional[int] = None,
     ) -> Iterator[Signal]:
         """Yield signals from the SSE stream as they are created.
 
-        Pass the last received signal ID as ``last_event_id`` to replay
-        anything stored while disconnected, then continue live. The
-        iterator blocks; break out of the loop to disconnect.
+        Automatic recovery (default): if the connection drops — server
+        restart, slow-subscriber disconnect, network error — the client
+        reconnects with exponential backoff (1s doubling to 30s) and
+        resumes from the last received signal ID, so missed signals are
+        replayed and none are duplicated or silently lost. Auth errors
+        (401/403) are not retried. Set ``auto_reconnect=False`` for a
+        single connection, or ``max_retries`` to bound recovery.
         """
+        last_id = last_event_id
+        failures = 0
+        while True:
+            try:
+                for signal in self._stream_once(last_id):
+                    failures = 0
+                    last_id = signal.id
+                    yield signal
+            except NewsPulseError as exc:
+                if exc.status in (401, 403) or not auto_reconnect:
+                    raise
+                failures += 1
+                if max_retries is not None and failures > max_retries:
+                    raise
+                time.sleep(min(30.0, 2.0 ** (failures - 1)))
+                continue
+            except (OSError, http.client.HTTPException):
+                if not auto_reconnect:
+                    raise
+                failures += 1
+                if max_retries is not None and failures > max_retries:
+                    raise
+                time.sleep(min(30.0, 2.0 ** (failures - 1)))
+                continue
+            # Clean EOF: server closed the stream (shutdown or
+            # slow-subscriber resync). Reconnect and replay.
+            if not auto_reconnect:
+                return
+            failures += 1
+            if max_retries is not None and failures > max_retries:
+                return
+            time.sleep(min(30.0, 2.0 ** (failures - 1)))
+
+    def _stream_once(self, last_event_id: Optional[str]) -> Iterator[Signal]:
         headers = {}
         if last_event_id:
             headers["Last-Event-ID"] = last_event_id
@@ -366,7 +410,7 @@ class AsyncNewsPulseClient:
         return await asyncio.to_thread(self._sync.get_signal, signal_id)
 
     async def stream_signals(
-        self, *, last_event_id: Optional[str] = None
+        self, *, last_event_id: Optional[str] = None, auto_reconnect: bool = True
     ) -> AsyncIterator[Signal]:
         """Async-iterate live signals; see NewsPulseClient.stream_signals."""
         events: "queue.Queue[object]" = queue.Queue(maxsize=64)
@@ -375,7 +419,7 @@ class AsyncNewsPulseClient:
 
         def produce() -> None:
             try:
-                for signal in self._sync.stream_signals(last_event_id=last_event_id):
+                for signal in self._sync.stream_signals(last_event_id=last_event_id, auto_reconnect=auto_reconnect):
                     if stop.is_set():
                         break
                     events.put(signal)

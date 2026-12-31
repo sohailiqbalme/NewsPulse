@@ -136,3 +136,59 @@ func TestEstimatedProvenanceAndTombstone(t *testing.T) {
 		}
 	})
 }
+
+// Freshness: a source with no success past grace is stale and the
+// engine reports not-ready; a fresh success flips it back.
+func TestFreshnessStaleAndReady(t *testing.T) {
+	src := &fakeSource{name: "wire", enabled: true, err: errors.New("boom")}
+	engine := NewEngine(
+		WithSources(src), WithStore(NewMemoryStore()),
+		WithPollInterval(10*time.Millisecond),
+	)
+	engine.startedAt = time.Now().Add(-time.Hour)
+	engine.trackHealth("wire", errors.New("boom"))
+	f := engine.Freshness()
+	if f.Ready || f.StaleSources != 1 {
+		t.Fatalf("freshness = %+v, want not ready + 1 stale", f)
+	}
+	engine.trackHealth("wire", nil)
+	f = engine.Freshness()
+	if !f.Ready || f.FreshSources != 1 {
+		t.Fatalf("freshness = %+v, want ready + 1 fresh", f)
+	}
+}
+
+// Historical uncertainty: pre-flag rows with published_at = fetched_at
+// are backfilled as estimated on open.
+func TestHistoricalEstimatedBackfill(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/legacy.db"
+	store, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 30, 4, 15, 0, 0, time.UTC)
+	legacy := makeSignal("legacy undated", base)
+	legacy.FetchedAt = base // undated fallback shape
+	if _, err := store.Upsert(context.Background(), legacy); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a pre-flag row.
+	if _, err := store.db.Exec(
+		`UPDATE signals SET published_at_estimated = 0 WHERE id = ?`, legacy.ID); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	reopened, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got, err := reopened.Get(context.Background(), legacy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.PublishedAtEstimated {
+		t.Fatal("historical undated row not backfilled as estimated")
+	}
+}

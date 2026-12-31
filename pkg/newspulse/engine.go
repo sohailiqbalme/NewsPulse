@@ -37,34 +37,90 @@ type Engine struct {
 	subsMu      sync.RWMutex
 	subscribers map[chan Signal]*sync.Once
 	retention   time.Duration
+	startedAt   time.Time
 }
 
 // SourceHealth is one source's ingestion state for readiness (R11).
 type SourceHealth struct {
 	Name                string    `json:"name"`
 	Enabled             bool      `json:"enabled"`
+	IntervalSeconds     int       `json:"interval_seconds"`
 	LastPollAt          time.Time `json:"last_poll_at,omitempty"`
 	LastSuccessAt       time.Time `json:"last_success_at,omitempty"`
 	LastError           string    `json:"last_error,omitempty"`
 	ConsecutiveFailures int       `json:"consecutive_failures"`
+	// Stale: no success within 2x the poll interval (or never, after
+	// the startup grace). Freshness, not just liveness.
+	Stale bool `json:"stale"`
+}
+
+// Freshness summarizes ingestion health for readiness decisions.
+type Freshness struct {
+	StartedAt      time.Time `json:"started_at"`
+	EnabledSources int       `json:"enabled_sources"`
+	FreshSources   int       `json:"fresh_sources"`
+	StaleSources   int       `json:"stale_sources"`
+	LastSuccessAt  time.Time `json:"last_success_at,omitempty"`
+	// Ready is false when the store-facing ingestion has produced no
+	// fresh source after the startup grace period.
+	Ready bool `json:"ready"`
 }
 
 // Health returns a snapshot of per-source ingestion health.
 func (e *Engine) Health() []SourceHealth {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	now := e.now()
 	out := make([]SourceHealth, 0, len(e.sources))
 	for _, src := range e.sources {
-		h := SourceHealth{Name: src.Name(), Enabled: sourceEnabled(src)}
+		interval := sourceInterval(src, e.interval)
+		h := SourceHealth{
+			Name: src.Name(), Enabled: sourceEnabled(src),
+			IntervalSeconds: int(interval.Seconds()),
+		}
 		if tracked, ok := e.health[src.Name()]; ok {
 			h.LastPollAt = tracked.LastPollAt
 			h.LastSuccessAt = tracked.LastSuccessAt
 			h.LastError = tracked.LastError
 			h.ConsecutiveFailures = tracked.ConsecutiveFailures
 		}
+		if h.Enabled {
+			grace := 2 * interval
+			switch {
+			case h.LastSuccessAt.IsZero():
+				h.Stale = now.Sub(e.startedAt) > grace
+			default:
+				h.Stale = now.Sub(h.LastSuccessAt) > grace
+			}
+		}
 		out = append(out, h)
 	}
 	return out
+}
+
+// Freshness computes the readiness summary from per-source health.
+func (e *Engine) Freshness() Freshness {
+	f := Freshness{StartedAt: e.startedAt}
+	for _, h := range e.Health() {
+		if !h.Enabled {
+			continue
+		}
+		f.EnabledSources++
+		if h.Stale {
+			f.StaleSources++
+		} else {
+			f.FreshSources++
+		}
+		if h.LastSuccessAt.After(f.LastSuccessAt) {
+			f.LastSuccessAt = h.LastSuccessAt
+		}
+	}
+	// Ready when at least one enabled source is fresh, or still inside
+	// the startup grace (first polls have not had a chance to land).
+	// With no enabled sources the API serves stored evidence: ready.
+	f.Ready = f.EnabledSources == 0 || f.FreshSources > 0 ||
+		e.now().Sub(e.startedAt) <= 2*e.interval
+	return f
 }
 
 func (e *Engine) trackHealth(name string, err error) {
@@ -168,6 +224,7 @@ func NewEngine(opts ...EngineOption) *Engine {
 		backoffBase: 30 * time.Second,
 		backoffMax:  30 * time.Minute,
 		now:         time.Now,
+		startedAt:   time.Now(),
 		jitter:      rand.Float64,
 		failures:    map[string]int{},
 		nextAllowed: map[string]time.Time{},

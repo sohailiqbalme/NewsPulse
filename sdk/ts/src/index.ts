@@ -205,11 +205,48 @@ export class NewsPulseClient {
    * browsers and Node alike.
    */
   async *streamSignals(
-    options: { lastEventId?: string; signal?: AbortSignal } = {},
+    options: {
+      lastEventId?: string;
+      signal?: AbortSignal;
+      /** Automatic recovery with Last-Event-ID replay (default true). */
+      autoReconnect?: boolean;
+      maxRetries?: number;
+    } = {},
+  ): AsyncGenerator<Signal, void, unknown> {
+    const autoReconnect = options.autoReconnect ?? true;
+    let lastId = options.lastEventId;
+    let failures = 0;
+    for (;;) {
+      try {
+        for await (const signal of this.streamOnce(lastId, options.signal)) {
+          failures = 0;
+          lastId = signal.id;
+          yield signal;
+        }
+      } catch (err) {
+        if (options.signal?.aborted) throw err;
+        if (err instanceof NewsPulseError && (err.status === 401 || err.status === 403)) throw err;
+        if (!autoReconnect) throw err;
+        failures += 1;
+        if (options.maxRetries !== undefined && failures > options.maxRetries) throw err;
+        await sleep(Math.min(30_000, 1000 * 2 ** (failures - 1)), options.signal);
+        continue;
+      }
+      // Clean EOF: server closed (shutdown / slow-subscriber resync).
+      if (!autoReconnect) return;
+      failures += 1;
+      if (options.maxRetries !== undefined && failures > options.maxRetries) return;
+      await sleep(Math.min(30_000, 1000 * 2 ** (failures - 1)), options.signal);
+    }
+  }
+
+  private async *streamOnce(
+    lastEventId: string | undefined,
+    signal?: AbortSignal,
   ): AsyncGenerator<Signal, void, unknown> {
     const extra: Record<string, string> = {};
-    if (options.lastEventId) extra["Last-Event-ID"] = options.lastEventId;
-    const resp = await this.request("/v1/signals/stream", "text/event-stream", extra, options.signal);
+    if (lastEventId) extra["Last-Event-ID"] = lastEventId;
+    const resp = await this.request("/v1/signals/stream", "text/event-stream", extra, signal);
     if (!resp.body) throw new NewsPulseError("stream response has no body", resp.status);
 
     const reader = resp.body.getReader();
@@ -254,3 +291,13 @@ export class NewsPulseClient {
 }
 
 export default NewsPulseClient;
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(signal.reason ?? new Error("aborted"));
+    }, { once: true });
+  });
+}

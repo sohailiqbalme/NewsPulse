@@ -88,7 +88,7 @@ test("auth error carries status", async () => {
 test("streamSignals replays with Last-Event-ID", async () => {
   const client = new NewsPulseClient(baseUrl, { apiKey: "test-key" });
   const events = [];
-  for await (const signal of client.streamSignals({ lastEventId: SIGNAL.id })) {
+  for await (const signal of client.streamSignals({ lastEventId: SIGNAL.id, autoReconnect: false })) {
     events.push(signal);
   }
   assert.equal(events.length, 1);

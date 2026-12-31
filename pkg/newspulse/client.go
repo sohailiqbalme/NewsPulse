@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -204,6 +205,54 @@ func (c *Client) GetSignal(ctx context.Context, id string) (Signal, error) {
 // signal until ctx is cancelled, the server closes the stream, or handler
 // returns an error. Pass the last received signal ID as lastEventID to
 // replay anything missed while disconnected ("" for live-only).
+// StreamWithRecovery is Stream with automatic reconnection: on any
+// drop (server restart, slow-subscriber disconnect, network error) it
+// reconnects with exponential backoff (1s doubling to 30s) resuming
+// from the last received signal ID, so missed signals replay instead
+// of being silently lost. It returns only on ctx cancellation, a
+// handler error, or an auth failure (401/403).
+func (c *Client) StreamWithRecovery(ctx context.Context, lastEventID string, handler func(Signal) error) error {
+	lastID := lastEventID
+	failures := 0
+	var handlerErr error
+	for {
+		handlerErr = nil
+		err := c.Stream(ctx, lastID, func(sig Signal) error {
+			failures = 0
+			lastID = sig.ID
+			if herr := handler(sig); herr != nil {
+				handlerErr = herr
+				return herr
+			}
+			return nil
+		})
+		if handlerErr != nil {
+			return handlerErr
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && (apiErr.StatusCode == 401 || apiErr.StatusCode == 403) {
+			return err
+		}
+		// Any other error (including clean EOF, err == nil) is a
+		// reconnect event.
+		failures++
+		delay := time.Second << (failures - 1)
+		if delay > 30*time.Second || delay <= 0 {
+			delay = 30 * time.Second
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func (c *Client) Stream(ctx context.Context, lastEventID string, handler func(Signal) error) error {
 	req, err := c.newRequest(ctx, http.MethodGet, "/v1/signals/stream")
 	if err != nil {

@@ -124,7 +124,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 401)
 
     def test_stream_replay(self):
-        events = list(self.client.stream_signals(last_event_id=SIGNAL["id"]))
+        events = list(self.client.stream_signals(last_event_id=SIGNAL["id"], auto_reconnect=False))
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].id, SIGNAL2["id"])
         self.assertEqual(FixtureHandler.last_headers.get("Last-Event-Id"), SIGNAL["id"])
@@ -144,15 +144,46 @@ class ClientTest(unittest.TestCase):
 
         client = NewsPulseClient(self.base_url, api_key="<redacted>", timeout=10.0)
         with patch("urllib.request.urlopen", fake_urlopen):
-            list(client.stream_signals())
+            list(client.stream_signals(auto_reconnect=False))
         self.assertIsNone(captured["timeout"])
+
+    def test_stream_auto_reconnect_recovers(self):
+        # First connection drops immediately; client must reconnect with
+        # Last-Event-ID and deliver the replayed signal.
+        import io
+        from unittest.mock import patch
+
+        body = (
+            f"id: {SIGNAL2['id']}\n"
+            "event: signal.created\n"
+            f"data: {json.dumps(SIGNAL2)}\n\n"
+        ).encode()
+        calls = []
+
+        def flaky_urlopen(request, timeout=None):
+            calls.append(dict(request.headers))
+            if len(calls) == 1:
+                raise ConnectionResetError("dropped")
+            return io.BytesIO(body)
+
+        client = NewsPulseClient(self.base_url, api_key="<redacted>")
+        with patch("urllib.request.urlopen", flaky_urlopen), patch(
+            "newspulse.client.time.sleep", lambda *_: None
+        ):
+            events = []
+            for signal in client.stream_signals(last_event_id=SIGNAL["id"], max_retries=2):
+                events.append(signal)
+                break
+        self.assertEqual([e.id for e in events], [SIGNAL2["id"]])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1].get("Last-event-id"), SIGNAL["id"])
 
     def test_async_client(self):
         async def run():
             client = AsyncNewsPulseClient(self.base_url, api_key="test-key")
             page = await client.list_signals(sector="POWER_IPP")
             self.assertEqual(page.items[0].id, SIGNAL["id"])
-            streamed = [s async for s in client.stream_signals(last_event_id=SIGNAL["id"])]
+            streamed = [s async for s in client.stream_signals(last_event_id=SIGNAL["id"], auto_reconnect=False)]
             self.assertEqual(streamed[0].id, SIGNAL2["id"])
 
         asyncio.run(run())

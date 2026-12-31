@@ -359,6 +359,16 @@ func NewSQLiteStore(db *sql.DB) (*SQLiteStore, error) {
 		!strings.Contains(err.Error(), "duplicate column") {
 		return nil, fmt.Errorf("newspulse: migrate sqlite schema: %w", err)
 	}
+	// Historical uncertainty backfill: rows stored before the estimated
+	// flag existed used fetch time as published_at for undated items,
+	// which is exactly published_at = fetched_at. Mark those rows
+	// estimated instead of presenting fetch time as publisher time.
+	// (A genuine same-second publication is indistinguishable; flagging
+	// it estimated is the honest direction.)
+	if _, err := db.Exec(`UPDATE signals SET published_at_estimated = 1
+		WHERE published_at_estimated = 0 AND published_at = fetched_at`); err != nil {
+		return nil, fmt.Errorf("newspulse: backfill estimated timestamps: %w", err)
+	}
 	return &SQLiteStore{db: db}, nil
 }
 

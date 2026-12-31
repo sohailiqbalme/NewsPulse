@@ -380,3 +380,41 @@ func TestClientIPTrustProxy(t *testing.T) {
 		t.Fatalf("trusted clientIP = %s, want XFF first hop", got)
 	}
 }
+
+// Pre-release: readiness freshness + protected diagnostics.
+
+func TestReadyDiagnosticsProtected(t *testing.T) {
+	// With an API key configured, unauthenticated /readyz gets status
+	// only — no per-source diagnostics or error detail.
+	srv, _, _ := testServer(t, "test-key", &fakeSource{})
+	resp, err := http.Get(srv.URL + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if _, leaked := body["sources"]; leaked {
+		t.Fatalf("diagnostics leaked without auth: %v", body)
+	}
+	if _, leaked := body["freshness"]; leaked {
+		t.Fatalf("freshness leaked without auth: %v", body)
+	}
+	// With the key, detail is available.
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/readyz", nil)
+	req.Header.Set("X-API-Key", "test-key")
+	resp2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	var body2 map[string]any
+	if err := json.NewDecoder(resp2.Body).Decode(&body2); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body2["sources"]; !ok {
+		t.Fatalf("authenticated readyz missing sources: %v", body2)
+	}
+}
