@@ -239,7 +239,11 @@ func (c *Client) StreamWithRecovery(ctx context.Context, lastEventID string, han
 		// Any other error (including clean EOF, err == nil) is a
 		// reconnect event.
 		failures++
-		delay := time.Second << (failures - 1)
+		shift := failures - 1
+		if shift > 5 {
+			shift = 5
+		}
+		delay := time.Second << shift
 		if delay > 30*time.Second || delay <= 0 {
 			delay = 30 * time.Second
 		}

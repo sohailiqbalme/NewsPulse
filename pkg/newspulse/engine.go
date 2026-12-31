@@ -52,6 +52,9 @@ type SourceHealth struct {
 	// Stale: no success within 2x the poll interval (or never, after
 	// the startup grace). Freshness, not just liveness.
 	Stale bool `json:"stale"`
+	// Initializing: never succeeded yet, still inside startup grace.
+	// Initializing is NOT fresh (F22).
+	Initializing bool `json:"initializing"`
 }
 
 // Freshness summarizes ingestion health for readiness decisions.
@@ -60,6 +63,7 @@ type Freshness struct {
 	EnabledSources int       `json:"enabled_sources"`
 	FreshSources   int       `json:"fresh_sources"`
 	StaleSources   int       `json:"stale_sources"`
+	Initializing   int       `json:"initializing_sources"`
 	LastSuccessAt  time.Time `json:"last_success_at,omitempty"`
 	// Ready is false when the store-facing ingestion has produced no
 	// fresh source after the startup grace period.
@@ -88,7 +92,13 @@ func (e *Engine) Health() []SourceHealth {
 			grace := 2 * interval
 			switch {
 			case h.LastSuccessAt.IsZero():
-				h.Stale = now.Sub(e.startedAt) > grace
+				// Never succeeded: initializing inside grace, stale
+				// after it. Never counted fresh (F22).
+				if now.Sub(e.startedAt) > grace {
+					h.Stale = true
+				} else {
+					h.Initializing = true
+				}
 			default:
 				h.Stale = now.Sub(h.LastSuccessAt) > grace
 			}
@@ -106,20 +116,23 @@ func (e *Engine) Freshness() Freshness {
 			continue
 		}
 		f.EnabledSources++
-		if h.Stale {
+		switch {
+		case h.Stale:
 			f.StaleSources++
-		} else {
+		case h.Initializing:
+			f.Initializing++
+		default:
 			f.FreshSources++
 		}
 		if h.LastSuccessAt.After(f.LastSuccessAt) {
 			f.LastSuccessAt = h.LastSuccessAt
 		}
 	}
-	// Ready when at least one enabled source is fresh, or still inside
-	// the startup grace (first polls have not had a chance to land).
-	// With no enabled sources the API serves stored evidence: ready.
-	f.Ready = f.EnabledSources == 0 || f.FreshSources > 0 ||
-		e.now().Sub(e.startedAt) <= 2*e.interval
+	// Ready only when at least one enabled source has actually
+	// succeeded recently. Initializing sources do not make the
+	// service ready (F22). With no enabled sources the API serves
+	// stored evidence: ready.
+	f.Ready = f.EnabledSources == 0 || f.FreshSources > 0
 	return f
 }
 

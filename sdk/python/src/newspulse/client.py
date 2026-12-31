@@ -337,7 +337,7 @@ class NewsPulseClient:
                 failures += 1
                 if max_retries is not None and failures > max_retries:
                     raise
-                time.sleep(min(30.0, 2.0 ** (failures - 1)))
+                time.sleep(min(30.0, 2.0 ** min(failures - 1, 5)))
                 continue
             except (OSError, http.client.HTTPException):
                 if not auto_reconnect:
@@ -345,7 +345,7 @@ class NewsPulseClient:
                 failures += 1
                 if max_retries is not None and failures > max_retries:
                     raise
-                time.sleep(min(30.0, 2.0 ** (failures - 1)))
+                time.sleep(min(30.0, 2.0 ** min(failures - 1, 5)))
                 continue
             # Clean EOF: server closed the stream (shutdown or
             # slow-subscriber resync). Reconnect and replay.
@@ -354,7 +354,7 @@ class NewsPulseClient:
             failures += 1
             if max_retries is not None and failures > max_retries:
                 return
-            time.sleep(min(30.0, 2.0 ** (failures - 1)))
+            time.sleep(min(30.0, 2.0 ** min(failures - 1, 5)))
 
     def _stream_once(self, last_event_id: Optional[str]) -> Iterator[Signal]:
         headers = {}

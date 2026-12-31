@@ -178,6 +178,24 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[1].get("Last-event-id"), SIGNAL["id"])
 
+    def test_backoff_never_overflows(self):
+        # F23: 2.0 ** (failures - 1) overflowed at failure 1025.
+        delays = []
+        client = NewsPulseClient(self.base_url, api_key="<redacted>")
+
+        def always_fail(request, timeout=None):
+            raise ConnectionResetError("dropped")
+
+        from unittest.mock import patch
+
+        with patch("urllib.request.urlopen", always_fail), patch(
+            "newspulse.client.time.sleep", delays.append
+        ):
+            with self.assertRaises(ConnectionResetError):
+                list(client.stream_signals(max_retries=2000))
+        self.assertTrue(delays)
+        self.assertLessEqual(max(delays), 30.0)
+
     def test_async_client(self):
         async def run():
             client = AsyncNewsPulseClient(self.base_url, api_key="test-key")

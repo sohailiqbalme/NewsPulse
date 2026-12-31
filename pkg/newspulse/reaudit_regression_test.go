@@ -192,3 +192,22 @@ func TestHistoricalEstimatedBackfill(t *testing.T) {
 		t.Fatal("historical undated row not backfilled as estimated")
 	}
 }
+
+// F22: sources that never succeeded are initializing, never fresh, and
+// the engine is not ready during startup.
+func TestInitializingSourcesAreNotFresh(t *testing.T) {
+	src := &fakeSource{name: "wire", enabled: true, err: errors.New("proxy blocked")}
+	engine := NewEngine(
+		WithSources(src), WithStore(NewMemoryStore()),
+		WithPollInterval(30*time.Minute),
+	)
+	engine.trackHealth("wire", errors.New("proxy blocked"))
+	f := engine.Freshness()
+	if f.Ready || f.FreshSources != 0 || f.Initializing != 1 || f.StaleSources != 0 {
+		t.Fatalf("freshness = %+v, want initializing=1 fresh=0 ready=false", f)
+	}
+	health := engine.Health()
+	if !health[0].Initializing || health[0].Stale {
+		t.Fatalf("health = %+v, want initializing", health[0])
+	}
+}

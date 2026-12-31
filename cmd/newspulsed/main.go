@@ -489,8 +489,12 @@ func (s *server) handleReady(w http.ResponseWriter, r *http.Request) {
 	status := "ready"
 	code := http.StatusOK
 	if !freshness.Ready {
-		status = "degraded"
 		code = http.StatusServiceUnavailable
+		if freshness.Initializing > 0 && freshness.StaleSources == 0 {
+			status = "initializing"
+		} else {
+			status = "degraded"
+		}
 	}
 	body := map[string]any{"status": status}
 	if detail {

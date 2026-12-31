@@ -65,10 +65,30 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [status, store, sources]
+                required: [status]
                 properties:
-                  status: { type: string, example: ready }
+                  status:
+                    type: string
+                    enum: [ready, initializing, degraded, not_ready]
+                    example: ready
+                    description: |
+                      ready = store up and ingestion fresh. initializing /
+                      degraded / not_ready return HTTP 503. Unauthenticated
+                      callers receive status only; store, freshness and
+                      sources require the API key (or loopback when no
+                      key is configured).
                   store: { type: string, example: ok }
+                  freshness:
+                    type: object
+                    description: Ingestion freshness summary (authorized callers only)
+                    properties:
+                      started_at: { type: string, format: date-time }
+                      enabled_sources: { type: integer }
+                      fresh_sources: { type: integer }
+                      stale_sources: { type: integer }
+                      initializing_sources: { type: integer }
+                      last_success_at: { type: string, format: date-time }
+                      ready: { type: boolean }
                   sources:
                     type: array
                     items:

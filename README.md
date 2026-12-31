@@ -32,7 +32,7 @@ What it collects, for **any stock** (not a hardcoded list):
 - **Non-official**: analyst/brokerage reports, rumours and speculation
   (tagged `rumour`/`unconfirmed` when the wording says so), search
   trends (`source_type: trend`), press-release wires (`company`)
-- **24 real feeds live-verified on 2026-12-31** (Dawn, Tribune, Geo,
+- **27 configured feeds (23 enabled), live-verified on 2026-12-31** (Dawn, Tribune, Geo,
   PBS, ProPakistani, TechJuice, CNBC, Investing, BBC, Guardian,
   Crunchbase, Google Trends PK, …) — see [SOURCES.md](SOURCES.md) for
   the evidence registry, including sources that blocked us and were

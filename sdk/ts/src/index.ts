@@ -229,14 +229,14 @@ export class NewsPulseClient {
         if (!autoReconnect) throw err;
         failures += 1;
         if (options.maxRetries !== undefined && failures > options.maxRetries) throw err;
-        await sleep(Math.min(30_000, 1000 * 2 ** (failures - 1)), options.signal);
+        await sleep(Math.min(30_000, 1000 * 2 ** Math.min(failures - 1, 5)), options.signal);
         continue;
       }
       // Clean EOF: server closed (shutdown / slow-subscriber resync).
       if (!autoReconnect) return;
       failures += 1;
       if (options.maxRetries !== undefined && failures > options.maxRetries) return;
-      await sleep(Math.min(30_000, 1000 * 2 ** (failures - 1)), options.signal);
+      await sleep(Math.min(30_000, 1000 * 2 ** Math.min(failures - 1, 5)), options.signal);
     }
   }
 
