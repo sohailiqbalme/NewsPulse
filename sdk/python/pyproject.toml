@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "newspulse"
+version = "0.2.0"
+description = "Python SDK for NewsPulse: evidence-only stock news (fundamental, macro, sector, company, official, rumour, trend) with provenance and evidence links; no judgement"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Sohail Iqbal" }]
+keywords = ["psx", "pakistan", "macro", "signals", "sse"]
+# Zero required dependencies: the client uses only the standard library.
+dependencies = []
+
+[project.optional-dependencies]
+# Not required by the SDK; listed for users who prefer httpx in their own
+# transport layer alongside it.
+httpx = ["httpx>=0.27"]
+
+[project.urls]
+Homepage = "https://github.com/sohailiqbalme/NewsPulse"
+
+[tool.setuptools.packages.find]
+where = ["src"]

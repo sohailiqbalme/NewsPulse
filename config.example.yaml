@@ -1,0 +1,237 @@
+# newspulsed configuration — real, live-verified catalyst feeds.
+#
+# Every feed below was fetched and verified on 2026-12-31 (HTTP 200, real
+# RSS items with article links, robots.txt checked). Full evidence —
+# publisher homepage (main source link), feed URL, sample article — is in
+# SOURCES.md. Re-verify before relying on any feed long-term: publisher
+# URLs drift, and each publisher's terms govern your use.
+#
+# Copy to config.yaml and run:  ./newspulsed -config config.yaml
+# newspulse stores EVERY item and judges nothing: no bullish/bearish, no
+# confidence, no filtering by importance. Factual tags + mentioned
+# companies + provenance (type/homepage) + article URL as evidence.
+# Your project decides what any of it means.
+
+addr: ":8080"
+db_path: "newspulse.db"
+poll_interval_seconds: 300
+respect_robots: true
+# companies_file: "companies.json"  # optional full stock universe:
+#   [{"ticker":"SYS","name":"Systems Limited","sector":"IT"}]
+# Without it, a seed dictionary + generic extraction covers any company.
+
+sources:
+  # ---- Pakistan business / macro (fastest local catalysts) ----
+  - name: dawn_business
+    url: "https://www.dawn.com/feeds/business"
+    homepage: "https://www.dawn.com/business"
+    kind: rss
+    type: news
+    enabled: true
+
+  - name: tribune_business
+    url: "https://tribune.com.pk/feed/business"
+    homepage: "https://tribune.com.pk/business"
+    kind: rss
+    type: news
+    enabled: true
+
+  - name: geo_business
+    url: "https://www.geo.tv/rss/1/3"
+    homepage: "https://www.geo.tv/business"
+    kind: rss
+    type: news
+    enabled: true
+
+  # Official statistics: inflation, GDP, trade, LSM releases.
+  - name: pbs_official
+    url: "https://www.pbs.gov.pk/feed/"
+    homepage: "https://www.pbs.gov.pk/"
+    kind: rss
+    type: official
+    enabled: true
+    poll_interval_seconds: 1800
+
+  # ---- Pakistan politics / security (indirect shocks) ----
+  - name: dawn_pakistan
+    url: "https://www.dawn.com/feeds/pakistan"
+    homepage: "https://www.dawn.com/pakistan"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 600
+
+  - name: tribune_pakistan
+    url: "https://tribune.com.pk/feed/pakistan"
+    homepage: "https://tribune.com.pk/pakistan"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 600
+
+  # ---- Global macro / markets / energy / FX ----
+  - name: cnbc_economy
+    url: "https://www.cnbc.com/id/20910258/device/rss/rss.html"
+    homepage: "https://www.cnbc.com/economy/"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 600
+
+  - name: cnbc_finance
+    url: "https://www.cnbc.com/id/10000664/device/rss/rss.html"
+    homepage: "https://www.cnbc.com/finance/"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 600
+
+  - name: marketwatch_top
+    url: "http://feeds.marketwatch.com/marketwatch/topstories/"
+    homepage: "https://www.marketwatch.com/"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 600
+
+  - name: investing_economy
+    url: "https://www.investing.com/rss/news_14.rss"
+    homepage: "https://www.investing.com/news/economy-news"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 600
+
+  - name: investing_commodities
+    url: "https://www.investing.com/rss/news_11.rss"
+    homepage: "https://www.investing.com/news/commodities-news"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 600
+
+  - name: fxstreet_news
+    url: "https://www.fxstreet.com/rss/news"
+    homepage: "https://www.fxstreet.com/news"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 600
+
+  - name: bbc_business
+    url: "http://feeds.bbci.co.uk/news/business/rss.xml"
+    homepage: "https://www.bbc.com/business"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 900
+
+  - name: guardian_business
+    url: "https://www.theguardian.com/business/rss"
+    homepage: "https://www.theguardian.com/business"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 900
+
+  # ---- Deals / M&A / funding / layoffs (global) ----
+  - name: crunchbase_news
+    url: "https://news.crunchbase.com/feed/"
+    homepage: "https://news.crunchbase.com/"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 900
+
+  - name: techcrunch
+    url: "https://techcrunch.com/feed/"
+    homepage: "https://techcrunch.com/"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 900
+
+  # ---- Regional: Gulf investment/remittances, India markets ----
+  - name: arabnews
+    url: "https://www.arabnews.com/rss.xml"
+    homepage: "https://www.arabnews.com/"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 900
+
+  - name: economictimes_markets
+    url: "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"
+    homepage: "https://economictimes.indiatimes.com/markets"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 900
+
+  # ---- Verified but disabled by default (broader / noisier) ----
+  - name: dawn_world
+    url: "https://www.dawn.com/feeds/world"
+    homepage: "https://www.dawn.com/world"
+    kind: rss
+    type: news
+    enabled: false
+    poll_interval_seconds: 900
+
+  - name: tribune_world
+    url: "https://tribune.com.pk/feed/world"
+    homepage: "https://tribune.com.pk/world"
+    kind: rss
+    type: news
+    enabled: false
+    poll_interval_seconds: 900
+
+  # ---- Company / sector-specific news (stock-level catalysts) ----
+  - name: propakistani
+    url: "https://propakistani.pk/feed/"
+    homepage: "https://propakistani.pk/"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 600
+
+  - name: techjuice
+    url: "https://www.techjuice.pk/feed/"
+    homepage: "https://www.techjuice.pk/"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 900
+
+  - name: pakwheels_blog
+    url: "https://www.pakwheels.com/blog/feed/"
+    homepage: "https://www.pakwheels.com/blog/"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 900
+
+  - name: tribune_technology
+    url: "https://tribune.com.pk/feed/technology"
+    homepage: "https://tribune.com.pk/technology"
+    kind: rss
+    type: news
+    enabled: true
+    poll_interval_seconds: 900
+
+  # ---- Trends / rumour-adjacent (labelled, never judged) ----
+  - name: google_trends_pk
+    url: "https://trends.google.com/trending/rss?geo=PK"
+    homepage: "https://trends.google.com/trending?geo=PK"
+    kind: rss
+    type: trend
+    enabled: true
+    poll_interval_seconds: 1800
+
+  # ---- Company press-release wire (global, noisy: off by default) ----
+  - name: prnewswire
+    url: "https://www.prnewswire.com/rss/news-releases-list.rss"
+    homepage: "https://www.prnewswire.com/"
+    kind: rss
+    type: company
+    enabled: false
+    poll_interval_seconds: 900

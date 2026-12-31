@@ -1,0 +1,39 @@
+{
+  "author": "Sohail Iqbal",
+  "description": "TypeScript/JavaScript SDK for newspulse: indirect macro/sector catalyst signals for Pakistan Stock Exchange (PSX) equities",
+  "devDependencies": {
+    "typescript": "7.1.2"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "keywords": [
+    "psx",
+    "pakistan",
+    "macro",
+    "signals",
+    "sse"
+  ],
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "name": "@newspulse/client",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test \"test/**/*.test.mjs\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "version": "0.2.0"
+}

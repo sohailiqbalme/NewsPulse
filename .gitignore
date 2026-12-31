@@ -1,0 +1,28 @@
+# Go
+/bin/
+*.test
+*.out
+
+# newspulsed runtime
+*.db
+*.db-shm
+*.db-wal
+config.yaml
+.env
+
+# SDKs
+sdk/ts/node_modules/
+sdk/ts/dist/
+sdk/generated/
+__pycache__/
+*.egg-info/
+build/
+dist/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+*.db.bak*
+newspulsed.log

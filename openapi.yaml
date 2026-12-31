@@ -1,0 +1,289 @@
+openapi: 3.1.0
+info:
+  title: newspulse API
+  version: 0.2.0
+  description: |
+    Every kind of stock-relevant news from official and non-official
+    sources — fundamental results, macro/sector drivers, company
+    operations, official releases, analyst reports, rumours and trends —
+    as evidence records with factual tags, mentioned companies (any
+    stock), provenance (source, source_type, source_homepage) and the
+    article URL as evidence.
+
+    newspulse decides NOTHING: there is no bullish/bearish, confidence,
+    score or recommendation anywhere in this contract. Consuming
+    projects build their own analysis layer and decide what news means.
+
+    This file plus `schemas/signal.json` are the canonical,
+    language-neutral wire contract. The Go core, the Python and
+    TypeScript SDKs in `sdk/`, and any generated client (Rust, Java, ...)
+    must all agree with it. JSON field names are snake_case and
+    timestamps are ISO-8601 UTC.
+
+    Streaming is specified in `asyncapi.yaml`: every SSE event on
+    `GET /v1/signals/stream` carries `id: <signal_id>`,
+    `event: signal.created` and `data: <canonical Signal JSON>`.
+  license:
+    name: MIT
+servers:
+  - url: http://localhost:8080
+    description: Local newspulsed
+tags:
+  - name: signals
+  - name: system
+security:
+  - ApiKeyAuth: []
+paths:
+  /healthz:
+    get:
+      tags: [system]
+      operationId: getHealth
+      summary: Liveness probe (no auth required)
+      security: []
+      responses:
+        "200":
+          description: Service is up
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    example: ok
+  /v1/signals:
+    get:
+      tags: [signals]
+      operationId: listSignals
+      summary: List signals, newest first
+      description: |
+        All filters are factual selectors (source, source_type, tag,
+        company, sector, time). Paginate with the opaque `next_cursor`
+        returned by the previous page. Responses carry a strong `ETag`;
+        send it back as `If-None-Match` to get `304 Not Modified`.
+      parameters:
+        - name: sector
+          in: query
+          description: Entity sector code, e.g. POWER_IPP, BANKING, TEXTILE.
+          schema: { type: string }
+          example: OIL_GAS
+        - name: source_type
+          in: query
+          description: Provenance label - official, news, company, analyst, rumour, social, trend, aggregator.
+          schema: { type: string }
+          example: official
+        - name: company
+          in: query
+          description: Ticker (SYS) or company-name substring. Works for any stock.
+          schema: { type: string }
+          example: SYS
+        - name: source
+          in: query
+          description: Source name, e.g. dawn_business.
+          schema: { type: string }
+        - name: tag
+          in: query
+          description: Exact tag, e.g. layoffs or company:SYS for stock-specific news.
+          schema: { type: string }
+          example: company:SYS
+        - name: since
+          in: query
+          description: Only signals published at or after this ISO-8601 UTC time.
+          schema: { type: string, format: date-time }
+        - name: until
+          in: query
+          description: Only signals published before this ISO-8601 UTC time.
+          schema: { type: string, format: date-time }
+        - name: limit
+          in: query
+          description: Page size (default 50, maximum 200).
+          schema: { type: integer, minimum: 0, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          description: Opaque pagination cursor from a previous response.
+          schema: { type: string }
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: One page of signals
+          headers:
+            ETag:
+              schema: { type: string }
+            Cache-Control:
+              schema: { type: string }
+              example: public, max-age=30
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SignalList"
+              example:
+                items:
+                  - id: sig_9f1a2b3c4d5e6f708192a3b4
+                    source: dawn_business
+                    source_type: news
+                    source_homepage: https://www.dawn.com/business
+                    headline: Systems Limited lays off employees amid restructuring
+                    summary: Short normalized excerpt
+                    published_at: "2026-12-31T04:15:00Z"
+                    fetched_at: "2026-12-31T04:16:00Z"
+                    url: https://example.com/article
+                    content_hash: "sha256:9f1a2b3c4d5e6f708192a3b44d5e6f708192a3b44d5e6f708192a3b44d5e6f70"
+                    tags: [company:sys, layoffs, restructuring]
+                    entities:
+                      - kind: company
+                        name: Systems Limited
+                        ticker: SYS
+                        sector: IT
+                    categories: [Business]
+                next_cursor: ""
+        "304":
+          description: Not modified (ETag matched)
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /v1/signals/{id}:
+    get:
+      tags: [signals]
+      operationId: getSignal
+      summary: Get one signal by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, pattern: "^sig_[0-9a-f]{24}$" }
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: The signal
+          headers:
+            ETag:
+              schema: { type: string }
+            Cache-Control:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/signal.json"
+        "304":
+          description: Not modified (ETag matched)
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/signals/stream:
+    get:
+      tags: [signals]
+      operationId: streamSignals
+      summary: Stream new signals as Server-Sent Events
+      description: |
+        Each event is framed exactly as:
+
+        ```
+        id: sig_9f1a2b3c4d5e6f708192a3b4
+        event: signal.created
+        data: {"id":"sig_...","source":"dawn_business","source_type":"news","source_homepage":"https://www.dawn.com/business",...}
+
+        ```
+
+        `data` is the canonical Signal JSON defined by
+        `schemas/signal.json`. A `: heartbeat` comment is sent every 15
+        seconds. Reconnect with the `Last-Event-ID` header (or
+        `?last_event_id=`) set to the last received signal ID to replay
+        signals stored while disconnected, then continue live. An unknown
+        ID replays nothing and goes live; resync via `GET /v1/signals`.
+        See `asyncapi.yaml` for the machine-readable event contract.
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: Last received signal ID, for replay.
+          schema: { type: string }
+        - name: last_event_id
+          in: query
+          required: false
+          description: Query-string alternative to the Last-Event-ID header.
+          schema: { type: string }
+      responses:
+        "200":
+          description: SSE stream of signal.created events
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |
+                id: sig_9f1a2b3c4d5e6f708192a3b4
+                event: signal.created
+                data: {"id":"sig_9f1a2b3c4d5e6f708192a3b4","source":"dawn_business","source_type":"news","source_homepage":"https://www.dawn.com/business","headline":"Systems Limited lays off employees amid restructuring","summary":"Short normalized excerpt","published_at":"2026-12-31T04:15:00Z","fetched_at":"2026-12-31T04:16:00Z","url":"https://example.com/article","content_hash":"sha256:9f1a2b3c4d5e6f708192a3b44d5e6f708192a3b44d5e6f708192a3b44d5e6f70","tags":["company:sys","layoffs","restructuring"],"entities":[{"kind":"company","name":"Systems Limited","ticker":"SYS","sector":"IT"}],"categories":["Business"]}
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        Required only when the operator sets NEWSPULSE_API_KEY. /healthz is
+        always open.
+  schemas:
+    Signal:
+      $ref: "./schemas/signal.json"
+    # Entity is spelled out here for code generators that cannot follow
+    # sub-path refs into schemas/signal.json. It must match the entities
+    # item schema in that file exactly.
+    Entity:
+      type: object
+      additionalProperties: false
+      required: [kind, name]
+      properties:
+        kind: { type: string, example: company }
+        name: { type: string, example: Systems Limited }
+        ticker: { type: string, example: SYS }
+        sector: { type: string, example: IT }
+    SignalList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "./schemas/signal.json"
+        next_cursor:
+          type: string
+          description: Cursor for the next page; empty or absent when exhausted.
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: missing or invalid X-API-Key
+  responses:
+    BadRequest:
+      description: Invalid query parameters
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: Missing or invalid X-API-Key
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Signal not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"

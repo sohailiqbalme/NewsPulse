@@ -1,0 +1,78 @@
+asyncapi: 3.0.0
+info:
+  title: newspulse signal stream
+  version: 0.1.0
+  description: |
+    Server-Sent Events contract for `GET /v1/signals/stream`.
+
+    Wire format (one event per newly stored signal, never a duplicate):
+
+    ```
+    id: <signal_id>
+    event: signal.created
+    data: <canonical Signal JSON, single line>
+
+    ```
+
+    A `: heartbeat` comment line is sent every 15 seconds. Clients
+    reconnect with `Last-Event-ID: <last signal_id>` (or
+    `?last_event_id=`) to replay signals stored while disconnected, in
+    insertion order, before live events resume. An unknown ID replays
+    nothing and goes live; resync with `GET /v1/signals` (see
+    `openapi.yaml`). The payload schema is `schemas/signal.json`, shared
+    with the REST API.
+  license:
+    name: MIT
+defaultContentType: application/json
+servers:
+  local:
+    host: localhost:8080
+    protocol: http
+    description: Local newspulsed (SSE over HTTP)
+channels:
+  signalStream:
+    address: /v1/signals/stream
+    description: Live stream of newly created indirect-catalyst signals.
+    messages:
+      signalCreated:
+        $ref: "#/components/messages/SignalCreated"
+operations:
+  receiveSignalCreated:
+    action: receive
+    channel:
+      $ref: "#/channels/signalStream"
+    summary: Receive signal.created events as they are stored.
+    description: |
+      Optional replay: send the Last-Event-ID header with the last
+      received signal ID. Authentication, when configured, is the same
+      X-API-Key header as the REST API.
+components:
+  messages:
+    SignalCreated:
+      name: signal.created
+      title: Signal created
+      summary: A new evidence record was stored. No judgement is attached; consumers decide.
+      contentType: application/json
+      payload:
+        $ref: "./schemas/signal.json"
+      examples:
+        - name: companyLayoffs
+          summary: Company layoff news with evidence link (no judgement attached)
+          payload:
+            id: sig_9f1a2b3c4d5e6f708192a3b4
+            source: dawn_business
+            source_type: news
+            source_homepage: https://www.dawn.com/business
+            headline: Systems Limited lays off employees amid restructuring
+            summary: Short normalized excerpt
+            published_at: "2026-12-31T04:15:00Z"
+            fetched_at: "2026-12-31T04:16:00Z"
+            url: https://example.com/article
+            content_hash: "sha256:9f1a2b3c4d5e6f708192a3b44d5e6f708192a3b44d5e6f708192a3b44d5e6f70"
+            tags: [company:sys, layoffs, restructuring]
+            entities:
+              - kind: company
+                name: Systems Limited
+                ticker: SYS
+                sector: IT
+            categories: [Business]

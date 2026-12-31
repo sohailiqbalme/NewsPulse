@@ -1,0 +1,481 @@
+package newspulse
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3" // SQLite driver, registered as "sqlite3"
+)
+
+// Store persists Signals idempotently. Implementations must be safe for
+// concurrent use.
+type Store interface {
+	// Upsert inserts sig unless its ContentHash already exists. It
+	// reports whether the signal was newly inserted; duplicates are
+	// ignored (never updated, never re-published), which is what makes
+	// restarts and re-fetches emit no duplicate SSE events.
+	Upsert(ctx context.Context, sig Signal) (inserted bool, err error)
+	// Has reports whether a signal with this content hash is stored.
+	Has(ctx context.Context, contentHash string) (bool, error)
+	// Get returns one signal by ID, or ErrNotFound.
+	Get(ctx context.Context, id string) (Signal, error)
+	// List returns one page ordered by published_at DESC, id DESC, plus
+	// the cursor for the next page (empty when exhausted).
+	List(ctx context.Context, filter Filter) (signals []Signal, nextCursor string, err error)
+	// ListAfter returns up to limit signals inserted after the signal
+	// with ID afterID, in insertion order. It backs SSE Last-Event-ID
+	// replay. An unknown afterID returns ErrNotFound.
+	ListAfter(ctx context.Context, afterID string, limit int) ([]Signal, error)
+	// Close releases store resources.
+	Close() error
+}
+
+// encodeCursor builds the opaque pagination cursor for a page boundary.
+func encodeCursor(sig Signal) string {
+	raw := strconv.FormatInt(sig.PublishedAt.UTC().UnixNano(), 10) + "|" + sig.ID
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// decodeCursor parses a cursor produced by encodeCursor.
+func decodeCursor(cursor string) (publishedAt time.Time, id string, err error) {
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return time.Time{}, "", fmt.Errorf("newspulse: invalid cursor")
+	}
+	nanosStr, id, ok := strings.Cut(string(raw), "|")
+	if !ok || id == "" {
+		return time.Time{}, "", fmt.Errorf("newspulse: invalid cursor")
+	}
+	nanos, err := strconv.ParseInt(nanosStr, 10, 64)
+	if err != nil {
+		return time.Time{}, "", fmt.Errorf("newspulse: invalid cursor")
+	}
+	return time.Unix(0, nanos).UTC(), id, nil
+}
+
+// sortSignals orders by published_at DESC, id DESC (the List order).
+func sortSignals(signals []Signal) {
+	sort.Slice(signals, func(i, j int) bool {
+		if !signals[i].PublishedAt.Equal(signals[j].PublishedAt) {
+			return signals[i].PublishedAt.After(signals[j].PublishedAt)
+		}
+		return signals[i].ID > signals[j].ID
+	})
+}
+
+// pageSignals applies cursor + limit to an already filtered, sorted slice.
+func pageSignals(signals []Signal, filter Filter) ([]Signal, string, error) {
+	if filter.Cursor != "" {
+		cursorTime, cursorID, err := decodeCursor(filter.Cursor)
+		if err != nil {
+			return nil, "", err
+		}
+		kept := signals[:0]
+		for _, sig := range signals {
+			if sig.PublishedAt.Before(cursorTime) ||
+				(sig.PublishedAt.Equal(cursorTime) && sig.ID < cursorID) {
+				kept = append(kept, sig)
+			}
+		}
+		signals = kept
+	}
+	limit := filter.EffectiveLimit()
+	next := ""
+	if len(signals) > limit {
+		next = encodeCursor(signals[limit-1])
+		signals = signals[:limit]
+	}
+	if signals == nil {
+		signals = []Signal{}
+	}
+	return signals, next, nil
+}
+
+// --- In-memory store ---
+
+// MemoryStore is a Store kept entirely in RAM. It suits embedding, tests
+// and short-lived tools; newspulsed uses SQLiteStore for durability.
+type MemoryStore struct {
+	mu       sync.RWMutex
+	byHash   map[string]Signal
+	byID     map[string]string // id -> content hash
+	sequence []string          // content hashes in insertion order
+}
+
+// NewMemoryStore returns an empty in-memory store.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		byHash: map[string]Signal{},
+		byID:   map[string]string{},
+	}
+}
+
+// Upsert implements Store.
+func (m *MemoryStore) Upsert(_ context.Context, sig Signal) (bool, error) {
+	EnsureIdentity(&sig)
+	sig = sig.Normalize()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.byHash[sig.ContentHash]; exists {
+		return false, nil
+	}
+	m.byHash[sig.ContentHash] = sig
+	m.byID[sig.ID] = sig.ContentHash
+	m.sequence = append(m.sequence, sig.ContentHash)
+	return true, nil
+}
+
+// Has implements Store.
+func (m *MemoryStore) Has(_ context.Context, contentHash string) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.byHash[contentHash]
+	return ok, nil
+}
+
+// Get implements Store.
+func (m *MemoryStore) Get(_ context.Context, id string) (Signal, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	hash, ok := m.byID[id]
+	if !ok {
+		return Signal{}, ErrNotFound
+	}
+	return m.byHash[hash], nil
+}
+
+// List implements Store.
+func (m *MemoryStore) List(_ context.Context, filter Filter) ([]Signal, string, error) {
+	if err := filter.Validate(); err != nil {
+		return nil, "", err
+	}
+	m.mu.RLock()
+	all := make([]Signal, 0, len(m.byHash))
+	for _, sig := range m.byHash {
+		if filter.Matches(sig) {
+			all = append(all, sig)
+		}
+	}
+	m.mu.RUnlock()
+	sortSignals(all)
+	return pageSignals(all, filter)
+}
+
+// ListAfter implements Store.
+func (m *MemoryStore) ListAfter(_ context.Context, afterID string, limit int) ([]Signal, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	hash, ok := m.byID[afterID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	start := -1
+	for i, h := range m.sequence {
+		if h == hash {
+			start = i
+			break
+		}
+	}
+	out := []Signal{}
+	for _, h := range m.sequence[start+1:] {
+		out = append(out, m.byHash[h])
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+// Close implements Store. It is a no-op for the memory store.
+func (m *MemoryStore) Close() error { return nil }
+
+// --- SQLite store ---
+
+const sqliteSchema = `
+CREATE TABLE IF NOT EXISTS signals (
+	seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+	id           TEXT NOT NULL UNIQUE,
+	content_hash TEXT NOT NULL UNIQUE,
+	source       TEXT NOT NULL,
+	source_type  TEXT NOT NULL DEFAULT 'news',
+	source_homepage TEXT NOT NULL DEFAULT '',
+	headline     TEXT NOT NULL,
+	summary      TEXT NOT NULL DEFAULT '',
+	published_at TEXT NOT NULL,
+	fetched_at   TEXT NOT NULL,
+	url          TEXT NOT NULL,
+	tags         TEXT NOT NULL DEFAULT '[]',
+	entities     TEXT NOT NULL DEFAULT '[]',
+	categories   TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_signals_published ON signals (published_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_signals_source ON signals (source);
+CREATE INDEX IF NOT EXISTS idx_signals_hash ON signals (content_hash);
+`
+
+// SQLiteStore is the durable Store used by newspulsed. Deduplication is
+// enforced by the UNIQUE constraint on content_hash, so concurrent pollers
+// and restarts cannot insert (or re-emit) a duplicate. The same schema
+// shape ports directly to Postgres (seq -> BIGSERIAL) behind this interface.
+type SQLiteStore struct {
+	db *sql.DB
+}
+
+// OpenSQLite opens (creating if needed) a SQLite database file and applies
+// the schema. Use ":memory:" for an ephemeral database.
+func OpenSQLite(path string) (*SQLiteStore, error) {
+	dsn := path
+	if path != ":memory:" {
+		dsn = "file:" + path + "?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL"
+	}
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("newspulse: open sqlite: %w", err)
+	}
+	// A single connection serializes writers and avoids "database is
+	// locked" under the poller + API server sharing one store.
+	db.SetMaxOpenConns(1)
+	store, err := NewSQLiteStore(db)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+// NewSQLiteStore wraps an existing *sql.DB (driver "sqlite3") and applies
+// the schema.
+func NewSQLiteStore(db *sql.DB) (*SQLiteStore, error) {
+	if _, err := db.Exec(sqliteSchema); err != nil {
+		return nil, fmt.Errorf("newspulse: apply sqlite schema: %w", err)
+	}
+	return &SQLiteStore{db: db}, nil
+}
+
+// Upsert implements Store.
+func (s *SQLiteStore) Upsert(ctx context.Context, sig Signal) (bool, error) {
+	EnsureIdentity(&sig)
+	sig = sig.Normalize()
+	tags, err := json.Marshal(sig.Tags)
+	if err != nil {
+		return false, err
+	}
+	entities, err := json.Marshal(sig.Entities)
+	if err != nil {
+		return false, err
+	}
+	categories, err := json.Marshal(sig.Categories)
+	if err != nil {
+		return false, err
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO signals
+			(id, content_hash, source, source_type, source_homepage, headline, summary,
+			 published_at, fetched_at, url, tags, entities, categories)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sig.ID, sig.ContentHash, sig.Source, sig.SourceType, sig.SourceHomepage,
+		sig.Headline, sig.Summary,
+		formatTime(sig.PublishedAt), formatTime(sig.FetchedAt), sig.URL,
+		string(tags), string(entities), string(categories))
+	if err != nil {
+		return false, fmt.Errorf("newspulse: upsert signal: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
+// Has implements Store.
+func (s *SQLiteStore) Has(ctx context.Context, contentHash string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM signals WHERE content_hash = ? LIMIT 1`, contentHash).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+const signalColumns = `id, source, source_type, source_homepage, headline, summary, published_at, fetched_at, url, content_hash, tags, entities, categories`
+
+func scanSignal(scanner interface{ Scan(dest ...any) error }) (Signal, error) {
+	var sig Signal
+	var published, fetched, tags, entities, categories string
+	err := scanner.Scan(&sig.ID, &sig.Source, &sig.SourceType, &sig.SourceHomepage,
+		&sig.Headline, &sig.Summary,
+		&published, &fetched, &sig.URL, &sig.ContentHash, &tags, &entities, &categories)
+	if err != nil {
+		return Signal{}, err
+	}
+	sig.PublishedAt, _ = time.Parse(time.RFC3339Nano, published)
+	sig.FetchedAt, _ = time.Parse(time.RFC3339Nano, fetched)
+	if err := json.Unmarshal([]byte(tags), &sig.Tags); err != nil {
+		return Signal{}, fmt.Errorf("newspulse: decode tags: %w", err)
+	}
+	if err := json.Unmarshal([]byte(entities), &sig.Entities); err != nil {
+		return Signal{}, fmt.Errorf("newspulse: decode entities: %w", err)
+	}
+	if err := json.Unmarshal([]byte(categories), &sig.Categories); err != nil {
+		return Signal{}, fmt.Errorf("newspulse: decode categories: %w", err)
+	}
+	return sig.Normalize(), nil
+}
+
+// Get implements Store.
+func (s *SQLiteStore) Get(ctx context.Context, id string) (Signal, error) {
+	sig, err := scanSignal(s.db.QueryRowContext(ctx,
+		`SELECT `+signalColumns+` FROM signals WHERE id = ?`, id))
+	if err == sql.ErrNoRows {
+		return Signal{}, ErrNotFound
+	}
+	return sig, err
+}
+
+// List implements Store. Tag/company/sector criteria are pushed into
+// SQL with json_each over the tags/entities JSON columns.
+func (s *SQLiteStore) List(ctx context.Context, filter Filter) ([]Signal, string, error) {
+	if err := filter.Validate(); err != nil {
+		return nil, "", err
+	}
+	var where []string
+	var args []any
+	if filter.Source != "" {
+		where = append(where, "source = ?")
+		args = append(args, filter.Source)
+	}
+	if !filter.Since.IsZero() {
+		where = append(where, "published_at >= ?")
+		args = append(args, formatTime(filter.Since))
+	}
+	if !filter.Until.IsZero() {
+		where = append(where, "published_at < ?")
+		args = append(args, formatTime(filter.Until))
+	}
+	if filter.Tag != "" {
+		where = append(where,
+			"EXISTS (SELECT 1 FROM json_each(signals.tags) AS jt WHERE lower(jt.value) = lower(?))")
+		args = append(args, filter.Tag)
+	}
+	if filter.Tag != "" {
+		where = append(where,
+			"EXISTS (SELECT 1 FROM json_each(signals.tags) AS jt WHERE lower(jt.value) = lower(?))")
+		args = append(args, filter.Tag)
+	}
+	if filter.Cursor != "" {
+		cursorTime, cursorID, err := decodeCursor(filter.Cursor)
+		if err != nil {
+			return nil, "", err
+		}
+		where = append(where, "(published_at < ? OR (published_at = ? AND id < ?))")
+		args = append(args, formatTime(cursorTime), formatTime(cursorTime), cursorID)
+	}
+	if filter.SourceType != "" {
+		where = append(where, "lower(source_type) = lower(?)")
+		args = append(args, filter.SourceType)
+	}
+	if filter.Company != "" {
+		where = append(where,
+			"EXISTS (SELECT 1 FROM json_each(signals.entities) AS je WHERE "+
+				"upper(json_extract(je.value, '$.ticker')) = upper(?) "+
+				"OR lower(json_extract(je.value, '$.name')) LIKE '%' || lower(?) || '%')")
+		args = append(args, filter.Company, filter.Company)
+	}
+	if filter.Sector != "" {
+		where = append(where,
+			"EXISTS (SELECT 1 FROM json_each(signals.entities) AS je WHERE "+
+				"upper(json_extract(je.value, '$.sector')) = upper(?))")
+		args = append(args, filter.Sector)
+	}
+
+	query := `SELECT ` + signalColumns + ` FROM signals`
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	limit := filter.EffectiveLimit()
+	query += " ORDER BY published_at DESC, id DESC LIMIT ?"
+	args = append(args, limit+1)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, "", fmt.Errorf("newspulse: list signals: %w", err)
+	}
+	defer rows.Close()
+	signals := []Signal{}
+	for rows.Next() {
+		sig, err := scanSignal(rows)
+		if err != nil {
+			return nil, "", err
+		}
+		signals = append(signals, sig)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	next := ""
+	if len(signals) > limit {
+		next = encodeCursor(signals[limit-1])
+		signals = signals[:limit]
+	}
+	return signals, next, nil
+}
+
+// ListAfter implements Store.
+func (s *SQLiteStore) ListAfter(ctx context.Context, afterID string, limit int) ([]Signal, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	var seq int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT seq FROM signals WHERE id = ?`, afterID).Scan(&seq)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+signalColumns+` FROM signals WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
+		seq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Signal{}
+	for rows.Next() {
+		sig, err := scanSignal(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sig)
+	}
+	return out, rows.Err()
+}
+
+// Close implements Store.
+func (s *SQLiteStore) Close() error { return s.db.Close() }
+
+// formatTime renders a fixed-width UTC timestamp so lexicographic ordering
+// in SQLite matches chronological ordering (RFC3339Nano trims trailing
+// zeros, which would break string comparison).
+func formatTime(t time.Time) string {
+	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
+}

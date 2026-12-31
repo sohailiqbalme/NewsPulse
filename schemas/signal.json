@@ -1,0 +1,140 @@
+{
+  "$id": "https://github.com/sohailiqbalme/NewsPulse/schemas/signal.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Canonical newspulse evidence record: one piece of stock-relevant news (fundamental, macro, sector, company, official, analyst, rumour or trend) with factual tags, mentioned companies, provenance and the article URL as evidence. newspulse makes NO judgement: there is deliberately no direction, confidence, score or recommendation field. Consuming projects decide what anything means. Field names are snake_case; timestamps are ISO-8601 UTC.",
+  "properties": {
+    "categories": {
+      "description": "Feed-provided categories, verbatim.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "content_hash": {
+      "description": "Deterministic deduplication hash over canonical URL, normalized headline and publication time.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "entities": {
+      "description": "Companies mentioned. Ticker/sector present when known; unknown companies still appear by name, so any stock can be tracked.",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "example": "company",
+            "type": "string"
+          },
+          "name": {
+            "example": "Systems Limited",
+            "minLength": 1,
+            "type": "string"
+          },
+          "sector": {
+            "example": "IT",
+            "type": "string"
+          },
+          "ticker": {
+            "example": "SYS",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ],
+        "title": "Entity",
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "fetched_at": {
+      "description": "ISO-8601 UTC fetch time.",
+      "example": "2026-12-31T04:16:00Z",
+      "format": "date-time",
+      "type": "string"
+    },
+    "headline": {
+      "example": "Systems Limited lays off employees amid restructuring",
+      "minLength": 1,
+      "type": "string"
+    },
+    "id": {
+      "description": "Deterministic ID: sig_ plus first 24 hex chars of the content hash digest.",
+      "example": "sig_9f1a2b3c4d5e6f708192a3b4",
+      "pattern": "^sig_[0-9a-f]{24}$",
+      "type": "string"
+    },
+    "published_at": {
+      "description": "ISO-8601 UTC publication time.",
+      "example": "2026-12-31T04:15:00Z",
+      "format": "date-time",
+      "type": "string"
+    },
+    "source": {
+      "description": "Configured source name.",
+      "example": "dawn_business",
+      "minLength": 1,
+      "type": "string"
+    },
+    "source_homepage": {
+      "description": "Publisher main site URL (provenance). May be empty.",
+      "example": "https://www.dawn.com/business",
+      "type": "string"
+    },
+    "source_type": {
+      "description": "Provenance label. Consumers weight official vs rumour themselves.",
+      "enum": [
+        "official",
+        "news",
+        "company",
+        "analyst",
+        "rumour",
+        "social",
+        "trend",
+        "aggregator"
+      ],
+      "example": "news",
+      "type": "string"
+    },
+    "summary": {
+      "description": "Short normalized excerpt; may be empty.",
+      "type": "string"
+    },
+    "tags": {
+      "description": "Factual topic tags, e.g. layoffs, fundamentals, rumour, company:sys. Never a judgement.",
+      "example": [
+        "company:sys",
+        "layoffs",
+        "restructuring"
+      ],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "url": {
+      "description": "Article link - the evidence for this record.",
+      "example": "https://example.com/article",
+      "format": "uri",
+      "type": "string"
+    }
+  },
+  "required": [
+    "id",
+    "source",
+    "source_type",
+    "source_homepage",
+    "headline",
+    "summary",
+    "published_at",
+    "fetched_at",
+    "url",
+    "content_hash",
+    "tags",
+    "entities",
+    "categories"
+  ],
+  "title": "Signal",
+  "type": "object"
+}
