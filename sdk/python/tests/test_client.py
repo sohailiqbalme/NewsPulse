@@ -129,6 +129,24 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(events[0].id, SIGNAL2["id"])
         self.assertEqual(FixtureHandler.last_headers.get("Last-Event-Id"), SIGNAL["id"])
 
+    def test_stream_has_no_socket_timeout(self):
+        # F02 regression: stream must not inherit the 10s request timeout;
+        # heartbeats arrive every 15s, so a socket timeout kills idle
+        # streams. timeout=None must reach urlopen as None.
+        import io
+        from unittest.mock import patch
+
+        captured = {}
+
+        def fake_urlopen(request, timeout=None):
+            captured["timeout"] = timeout
+            return io.BytesIO(b"")
+
+        client = NewsPulseClient(self.base_url, api_key="<redacted>", timeout=10.0)
+        with patch("urllib.request.urlopen", fake_urlopen):
+            list(client.stream_signals())
+        self.assertIsNone(captured["timeout"])
+
     def test_async_client(self):
         async def run():
             client = AsyncNewsPulseClient(self.base_url, api_key="test-key")

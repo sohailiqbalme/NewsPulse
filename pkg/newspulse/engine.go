@@ -30,7 +30,12 @@ type Engine struct {
 	mu          sync.Mutex
 	failures    map[string]int
 	nextAllowed map[string]time.Time
+	// subsMu guards subscribers. publish holds the read lock while
+	// sending (non-blocking), unsubscribe holds the write lock while
+	// closing, so a send can never race a close (S04).
+	subsMu      sync.RWMutex
 	subscribers map[chan Signal]struct{}
+	retention   time.Duration
 }
 
 // EngineOption customizes an Engine (functional options).
@@ -91,6 +96,17 @@ func WithSourceBackoff(base, max time.Duration) EngineOption {
 	}
 }
 
+// WithRetention prunes signals published before now-d on each Run cycle.
+// Zero (default) keeps everything: evidence is not deleted unless the
+// operator explicitly sets a retention window.
+func WithRetention(d time.Duration) EngineOption {
+	return func(e *Engine) {
+		if d > 0 {
+			e.retention = d
+		}
+	}
+}
+
 // NewEngine builds an Engine from functional options.
 func NewEngine(opts ...EngineOption) *Engine {
 	e := &Engine{
@@ -124,29 +140,25 @@ func (e *Engine) Subscribe(buffer int) (<-chan Signal, func()) {
 		buffer = 64
 	}
 	ch := make(chan Signal, buffer)
-	e.mu.Lock()
+	e.subsMu.Lock()
 	e.subscribers[ch] = struct{}{}
-	e.mu.Unlock()
+	e.subsMu.Unlock()
 	var once sync.Once
 	unsubscribe := func() {
 		once.Do(func() {
-			e.mu.Lock()
+			e.subsMu.Lock()
 			delete(e.subscribers, ch)
-			e.mu.Unlock()
 			close(ch)
+			e.subsMu.Unlock()
 		})
 	}
 	return ch, unsubscribe
 }
 
 func (e *Engine) publish(sig Signal) {
-	e.mu.Lock()
-	subs := make([]chan Signal, 0, len(e.subscribers))
+	e.subsMu.RLock()
+	defer e.subsMu.RUnlock()
 	for ch := range e.subscribers {
-		subs = append(subs, ch)
-	}
-	e.mu.Unlock()
-	for _, ch := range subs {
 		select {
 		case ch <- sig:
 		default:
@@ -172,6 +184,21 @@ func sourceEnabled(src Source) bool {
 // The returned error is non-nil only when ctx is cancelled or every
 // polled source failed.
 func (e *Engine) RunOnce(ctx context.Context) (inserted int, err error) {
+	return e.pollSources(ctx, e.sources)
+}
+
+// sourceInterval honors an optional PollInterval() time.Duration method
+// (RSSSource provides one from per-source config, F04).
+func sourceInterval(src Source, fallback time.Duration) time.Duration {
+	if s, ok := src.(interface{ PollInterval() time.Duration }); ok {
+		if d := s.PollInterval(); d > 0 {
+			return d
+		}
+	}
+	return fallback
+}
+
+func (e *Engine) pollSources(ctx context.Context, sources []Source) (inserted int, err error) {
 	var (
 		mu       sync.Mutex
 		wg       sync.WaitGroup
@@ -180,7 +207,7 @@ func (e *Engine) RunOnce(ctx context.Context) (inserted int, err error) {
 		firstErr error
 	)
 	sem := make(chan struct{}, 8)
-	for _, src := range e.sources {
+	for _, src := range sources {
 		if !sourceEnabled(src) {
 			continue
 		}
@@ -246,9 +273,8 @@ func (e *Engine) pollSource(ctx context.Context, src Source) (int, error) {
 		if item.FetchedAt.IsZero() {
 			item.FetchedAt = e.now().UTC()
 		}
-		if item.PublishedAt.IsZero() {
-			item.PublishedAt = item.FetchedAt
-		}
+		// Undated items keep a zero PublishedAt into Signal() so their
+		// identity is stable across polls (F01).
 		sig := item.Signal()
 
 		// Dedupe before tagging: re-fetched items cost one lookup.
@@ -292,19 +318,56 @@ func (e *Engine) pollSource(ctx context.Context, src Source) (int, error) {
 // Run polls immediately, then on the engine interval, until ctx is
 // cancelled. It returns ctx.Err() on shutdown.
 func (e *Engine) Run(ctx context.Context) error {
-	if _, err := e.RunOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		e.logger.Warn("newspulse: initial poll failed", "error", err)
+	// Per-source schedule (F04): each source polls at its own configured
+	// interval, falling back to the engine interval. The loop wakes at
+	// the smallest interval (capped) and polls only due sources.
+	nextDue := map[string]time.Time{}
+	pollDue := func() {
+		now := e.now()
+		var due []Source
+		for _, src := range e.sources {
+			if !sourceEnabled(src) {
+				continue
+			}
+			if dueAt, ok := nextDue[src.Name()]; !ok || !now.Before(dueAt) {
+				due = append(due, src)
+				nextDue[src.Name()] = now.Add(sourceInterval(src, e.interval))
+			}
+		}
+		if len(due) > 0 {
+			if _, err := e.pollSources(ctx, due); err != nil && !errors.Is(err, context.Canceled) {
+				e.logger.Warn("newspulse: poll failed", "error", err)
+			}
+		}
+		if e.retention > 0 {
+			if n, err := e.store.Prune(ctx, e.now().Add(-e.retention)); err != nil {
+				e.logger.Warn("newspulse: retention prune failed", "error", err)
+			} else if n > 0 {
+				e.logger.Info("newspulse: retention pruned signals", "count", n)
+			}
+		}
 	}
-	ticker := time.NewTicker(e.interval)
+	pollDue()
+	wake := e.interval
+	for _, src := range e.sources {
+		if d := sourceInterval(src, e.interval); d < wake {
+			wake = d
+		}
+	}
+	if wake > time.Minute {
+		wake = time.Minute
+	}
+	if wake <= 0 {
+		wake = time.Minute
+	}
+	ticker := time.NewTicker(wake)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			if _, err := e.RunOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				e.logger.Warn("newspulse: poll failed", "error", err)
-			}
+			pollDue()
 		}
 	}
 }

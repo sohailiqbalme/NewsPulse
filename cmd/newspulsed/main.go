@@ -20,11 +20,14 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -38,6 +41,8 @@ type fileConfig struct {
 	DBPath              string                  `json:"db_path" yaml:"db_path"`
 	PollIntervalSeconds int                     `json:"poll_interval_seconds" yaml:"poll_interval_seconds"`
 	CompaniesFile       string                  `json:"companies_file" yaml:"companies_file"`
+	RetentionDays       int                     `json:"retention_days" yaml:"retention_days"`
+	AllowPrivateFeeds   bool                    `json:"allow_private_feeds" yaml:"allow_private_feeds"`
 	RespectRobots       *bool                   `json:"respect_robots" yaml:"respect_robots"`
 	Sources             []sourceConfigFileEntry `json:"sources" yaml:"sources"`
 }
@@ -53,6 +58,7 @@ type sourceConfigFileEntry struct {
 	PollIntervalSeconds int    `json:"poll_interval_seconds" yaml:"poll_interval_seconds"`
 	Homepage            string `json:"homepage" yaml:"homepage"`
 	UserAgent           string `json:"user_agent" yaml:"user_agent"`
+	AllowPrivate        bool   `json:"allow_private" yaml:"allow_private"`
 }
 
 func (e sourceConfigFileEntry) toSourceConfig() newspulse.SourceConfig {
@@ -69,21 +75,25 @@ func (e sourceConfigFileEntry) toSourceConfig() newspulse.SourceConfig {
 		PollIntervalSeconds: e.PollIntervalSeconds,
 		Homepage:            e.Homepage,
 		UserAgent:           e.UserAgent,
+		AllowPrivate:        e.AllowPrivate,
 	}
 }
 
 // config is the resolved service configuration.
 type config struct {
-	Addr          string
-	DBPath        string
-	APIKey        string
-	PollInterval  time.Duration
-	RespectRobots bool
-	UserAgent     string
-	Sources       []newspulse.SourceConfig
-	TaggerURL     string
-	TaggerKey     string
-	CompaniesFile string
+	Addr              string
+	DBPath            string
+	APIKey            string
+	PollInterval      time.Duration
+	RespectRobots     bool
+	UserAgent         string
+	Sources           []newspulse.SourceConfig
+	TaggerURL         string
+	TaggerKey         string
+	CompaniesFile     string
+	RetentionDays     int
+	AllowPrivateFeeds bool
+	AllowInsecure     bool
 }
 
 func envOr(key, fallback string) string {
@@ -97,7 +107,7 @@ func envOr(key, fallback string) string {
 func loadConfig(args []string) (config, error) {
 	fs := flag.NewFlagSet("newspulsed", flag.ContinueOnError)
 	configPath := fs.String("config", envOr("NEWSPULSE_CONFIG", ""), "path to YAML/JSON config file")
-	addr := fs.String("addr", "", "listen address (env NEWSPULSE_ADDR, default :8080)")
+	addr := fs.String("addr", "", "listen address (env NEWSPULSE_ADDR, default 127.0.0.1:8080)")
 	dbPath := fs.String("db", "", "SQLite database path (env NEWSPULSE_DB, default newspulse.db)")
 	poll := fs.Duration("poll", 0, "poll interval (env NEWSPULSE_POLL_INTERVAL, default 5m)")
 	if err := fs.Parse(args); err != nil {
@@ -105,7 +115,7 @@ func loadConfig(args []string) (config, error) {
 	}
 
 	cfg := config{
-		Addr:          ":8080",
+		Addr:          "127.0.0.1:8080",
 		DBPath:        "newspulse.db",
 		PollInterval:  5 * time.Minute,
 		RespectRobots: true,
@@ -132,6 +142,10 @@ func loadConfig(args []string) (config, error) {
 		if fc.CompaniesFile != "" {
 			cfg.CompaniesFile = fc.CompaniesFile
 		}
+		if fc.RetentionDays > 0 {
+			cfg.RetentionDays = fc.RetentionDays
+		}
+		cfg.AllowPrivateFeeds = fc.AllowPrivateFeeds
 		for _, entry := range fc.Sources {
 			cfg.Sources = append(cfg.Sources, entry.toSourceConfig())
 		}
@@ -145,6 +159,27 @@ func loadConfig(args []string) (config, error) {
 	cfg.TaggerURL = os.Getenv("NEWSPULSE_TAGGER_URL")
 	cfg.TaggerKey = os.Getenv("NEWSPULSE_TAGGER_API_KEY")
 	cfg.CompaniesFile = envOr("NEWSPULSE_COMPANIES_FILE", cfg.CompaniesFile)
+	if v := os.Getenv("NEWSPULSE_RETENTION_DAYS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return config{}, fmt.Errorf("NEWSPULSE_RETENTION_DAYS must be a non-negative integer")
+		}
+		cfg.RetentionDays = n
+	}
+	if v := os.Getenv("NEWSPULSE_ALLOW_PRIVATE_FEEDS"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return config{}, fmt.Errorf("NEWSPULSE_ALLOW_PRIVATE_FEEDS: %w", err)
+		}
+		cfg.AllowPrivateFeeds = b
+	}
+	if v := os.Getenv("NEWSPULSE_ALLOW_INSECURE"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return config{}, fmt.Errorf("NEWSPULSE_ALLOW_INSECURE: %w", err)
+		}
+		cfg.AllowInsecure = b
+	}
 	if v := os.Getenv("NEWSPULSE_POLL_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil {
@@ -233,10 +268,18 @@ func buildSources(cfg config, logger *slog.Logger) []newspulse.Source {
 				"source", sc.Name, "kind", kind)
 			continue
 		}
-		opts := []newspulse.RSSOption{newspulse.WithUserAgent(cfg.UserAgent)}
+		if cfg.AllowPrivateFeeds {
+			sc.AllowPrivate = true
+		}
+		// Per-source User-Agent wins over the global one (F08).
+		ua := sc.UserAgent
+		if ua == "" {
+			ua = cfg.UserAgent
+		}
+		opts := []newspulse.RSSOption{newspulse.WithUserAgent(ua)}
 		if cfg.RespectRobots {
 			opts = append(opts, newspulse.WithRobotsChecker(
-				newspulse.DefaultRobotsChecker(nil, cfg.UserAgent)))
+				newspulse.DefaultRobotsChecker(nil, ua)))
 		}
 		src, err := newspulse.NewRSSSource(sc, opts...)
 		if err != nil {
@@ -283,6 +326,65 @@ type server struct {
 	engine *newspulse.Engine
 	apiKey string
 	logger *slog.Logger
+	// limiter caps request rate per client IP (S03); streams caps
+	// concurrent SSE connections.
+	limiter *rateLimiter
+	streams atomic.Int64
+}
+
+// rateLimiter is a per-IP token bucket: burst 60, refill 5/s (300/min).
+type rateLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*tokenBucket
+}
+
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func newRateLimiter() *rateLimiter {
+	return &rateLimiter{buckets: map[string]*tokenBucket{}}
+}
+
+func (l *rateLimiter) allow(ip string) bool {
+	if l == nil {
+		return true
+	}
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// Bound memory: drop stale buckets when the map grows large.
+	if len(l.buckets) > 10000 {
+		for k, b := range l.buckets {
+			if now.Sub(b.last) > 10*time.Minute {
+				delete(l.buckets, k)
+			}
+		}
+	}
+	b, ok := l.buckets[ip]
+	if !ok {
+		b = &tokenBucket{tokens: 60, last: now}
+		l.buckets[ip] = b
+	}
+	b.tokens += now.Sub(b.last).Seconds() * 5
+	if b.tokens > 60 {
+		b.tokens = 60
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 // newHandler builds the API mux: health, list, item and SSE stream, with
@@ -293,7 +395,18 @@ func newHandler(srv *server) http.Handler {
 	mux.HandleFunc("GET /v1/signals", srv.handleList)
 	mux.HandleFunc("GET /v1/signals/stream", srv.handleStream)
 	mux.HandleFunc("GET /v1/signals/{id}", srv.handleGet)
-	return srv.authMiddleware(mux)
+	return srv.rateLimitMiddleware(srv.authMiddleware(mux))
+}
+
+func (s *server) rateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" && !s.limiter.allow(clientIP(r)) {
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *server) authMiddleware(next http.Handler) http.Handler {
@@ -344,6 +457,9 @@ func parseFilter(r *http.Request) (newspulse.Filter, error) {
 		}
 		filter.Limit = n
 	}
+	if err := newspulse.ValidateCursor(filter.Cursor); err != nil {
+		return newspulse.Filter{}, fmt.Errorf("invalid cursor")
+	}
 	if err := filter.Validate(); err != nil {
 		return newspulse.Filter{}, err
 	}
@@ -362,7 +478,7 @@ func (s *server) handleList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list signals")
 		return
 	}
-	writeCachedJSON(w, r, newspulse.ListResponse{Items: signals, NextCursor: nextCursor})
+	s.writeCachedJSON(w, r, newspulse.ListResponse{Items: signals, NextCursor: nextCursor})
 }
 
 func (s *server) handleGet(w http.ResponseWriter, r *http.Request) {
@@ -376,14 +492,22 @@ func (s *server) handleGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to get signal")
 		return
 	}
-	writeCachedJSON(w, r, sig)
+	s.writeCachedJSON(w, r, sig)
 }
 
 // handleStream serves Server-Sent Events. With Last-Event-ID (header or
 // ?last_event_id=) it first replays stored signals after that ID, then
 // streams live inserts. Subscribing before replay closes the gap between
 // replay and live; already-sent IDs are de-duplicated.
+const maxStreams = 64
+
 func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
+	if s.streams.Add(1) > maxStreams {
+		s.streams.Add(-1)
+		writeError(w, http.StatusServiceUnavailable, "too many stream connections")
+		return
+	}
+	defer s.streams.Add(-1)
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
@@ -404,7 +528,18 @@ func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	// Bounded dedupe set (S05): only IDs that could still arrive on the
+	// live channel need remembering; FIFO-evict beyond the cap.
 	sent := map[string]bool{}
+	var sentOrder []string
+	markSent := func(id string) {
+		sent[id] = true
+		sentOrder = append(sentOrder, id)
+		if len(sentOrder) > 4096 {
+			delete(sent, sentOrder[0])
+			sentOrder = sentOrder[1:]
+		}
+	}
 	send := func(sig newspulse.Signal) bool {
 		if sent[sig.ID] {
 			return true
@@ -416,21 +551,32 @@ func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
 		if _, err := fmt.Fprintf(w, "id: %s\nevent: signal.created\ndata: %s\n\n", sig.ID, data); err != nil {
 			return false
 		}
-		sent[sig.ID] = true
+		markSent(sig.ID)
 		flusher.Flush()
 		return true
 	}
 
 	if lastEventID != "" {
-		replay, err := s.store.ListAfter(r.Context(), lastEventID, 500)
-		if err != nil && !errors.Is(err, newspulse.ErrNotFound) {
-			s.logger.Warn("SSE replay failed", "last_event_id", lastEventID, "error", err)
-		}
+		// Replay in batches until exhausted: no silent 500 cap (F05).
 		// Unknown ID: replay nothing and go live; the client can resync
 		// with GET /v1/signals.
-		for _, sig := range replay {
-			if !send(sig) {
-				return
+		cursor := lastEventID
+		for {
+			replay, err := s.store.ListAfter(r.Context(), cursor, 500)
+			if err != nil {
+				if !errors.Is(err, newspulse.ErrNotFound) {
+					s.logger.Warn("SSE replay failed", "last_event_id", cursor, "error", err)
+				}
+				break
+			}
+			for _, sig := range replay {
+				if !send(sig) {
+					return
+				}
+				cursor = sig.ID
+			}
+			if len(replay) < 500 {
+				break
 			}
 		}
 	}
@@ -470,7 +616,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 // writeCachedJSON writes payload with a strong ETag and short Cache-Control,
 // answering 304 when If-None-Match matches.
-func writeCachedJSON(w http.ResponseWriter, r *http.Request, payload any) {
+func (s *server) writeCachedJSON(w http.ResponseWriter, r *http.Request, payload any) {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "encode response")
@@ -479,7 +625,13 @@ func writeCachedJSON(w http.ResponseWriter, r *http.Request, payload any) {
 	sum := sha256.Sum256(data)
 	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
 	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "public, max-age=30")
+	if s.apiKey != "" {
+		// Authenticated responses must never enter shared caches (S01).
+		w.Header().Set("Cache-Control", "private, max-age=30")
+		w.Header().Set("Vary", "X-API-Key")
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=30")
+	}
 	if match := r.Header.Get("If-None-Match"); match == etag || match == "*" {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -491,6 +643,28 @@ func writeCachedJSON(w http.ResponseWriter, r *http.Request, payload any) {
 
 func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
+}
+
+// checkBindSecurity refuses to expose an unauthenticated API on a
+// non-loopback interface unless the operator explicitly opts in (S02).
+func checkBindSecurity(cfg config) error {
+	if cfg.APIKey != "" || cfg.AllowInsecure {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(cfg.Addr)
+	if err != nil {
+		host = cfg.Addr
+	}
+	if host == "" {
+		return fmt.Errorf("refusing to listen on all interfaces without NEWSPULSE_API_KEY; set an API key, bind 127.0.0.1, or set NEWSPULSE_ALLOW_INSECURE=1")
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	if host == "localhost" {
+		return nil
+	}
+	return fmt.Errorf("refusing to listen on %s without NEWSPULSE_API_KEY; set an API key, bind 127.0.0.1, or set NEWSPULSE_ALLOW_INSECURE=1", cfg.Addr)
 }
 
 func run(args []string) error {
@@ -512,12 +686,16 @@ func run(args []string) error {
 		logger.Warn("no feed sources configured; API will serve stored signals only. " +
 			"Set NEWSPULSE_FEEDS, NEWSPULSE_SOURCES_JSON or -config (see config.example.yaml)")
 	}
+	if err := checkBindSecurity(cfg); err != nil {
+		return err
+	}
 	engine := newspulse.NewEngine(
 		newspulse.WithSources(sources...),
 		newspulse.WithTagger(buildTagger(cfg, logger)),
 		newspulse.WithStore(store),
 		newspulse.WithLogger(logger),
 		newspulse.WithPollInterval(cfg.PollInterval),
+		newspulse.WithRetention(time.Duration(cfg.RetentionDays)*24*time.Hour),
 	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -530,9 +708,17 @@ func run(args []string) error {
 	}()
 
 	httpServer := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           newHandler(&server{store: store, engine: engine, apiKey: cfg.APIKey, logger: logger}),
+		Addr: cfg.Addr,
+		Handler: newHandler(&server{
+			store: store, engine: engine, apiKey: cfg.APIKey,
+			logger: logger, limiter: newRateLimiter(),
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+		// WriteTimeout intentionally unset: SSE streams are long-lived.
+		// Per-connection abuse is bounded by the rate limiter, the SSE
+		// connection cap and ReadHeaderTimeout (S03/S08).
 	}
 	errCh := make(chan error, 1)
 	go func() {

@@ -12,7 +12,12 @@
 # companies + provenance (type/homepage) + article URL as evidence.
 # Your project decides what any of it means.
 
-addr: ":8080"
+# Loopback by default. To expose beyond this machine, set an API key
+# (NEWSPULSE_API_KEY) and change addr — unauthenticated public bind is
+# refused unless NEWSPULSE_ALLOW_INSECURE=1.
+addr: "127.0.0.1:8080"
+# retention_days: 365        # optional: prune older signals (default keep all)
+# allow_private_feeds: false # local dev feeds only (SSRF guard)
 db_path: "newspulse.db"
 poll_interval_seconds: 300
 respect_robots: true

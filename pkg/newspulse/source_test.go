@@ -47,7 +47,7 @@ func TestRSSSourceFetchAndConditionalRequest(t *testing.T) {
 	}))
 	defer server.Close()
 
-	src, err := NewRSSSource(SourceConfig{Name: "wire_rss", URL: server.URL + "/feed"})
+	src, err := NewRSSSource(SourceConfig{Name: "wire_rss", URL: server.URL + "/feed", Kind: "rss", AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestRSSSourceAtomFeed(t *testing.T) {
 	}))
 	defer server.Close()
 
-	src, err := NewRSSSource(SourceConfig{Name: "atom", URL: server.URL})
+	src, err := NewRSSSource(SourceConfig{Name: "atom", URL: server.URL, Kind: "rss", AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestRSSSourceRetries429ThenSucceeds(t *testing.T) {
 	}))
 	defer server.Close()
 
-	src, err := NewRSSSource(SourceConfig{Name: "wire", URL: server.URL},
+	src, err := NewRSSSource(SourceConfig{Name: "wire", URL: server.URL, Kind: "rss", AllowPrivate: true},
 		WithBackoff(time.Millisecond, 5*time.Millisecond))
 	if err != nil {
 		t.Fatal(err)
@@ -146,7 +146,7 @@ func TestRSSSource403IsBackoffEventNotRetriedInline(t *testing.T) {
 	}))
 	defer server.Close()
 
-	src, err := NewRSSSource(SourceConfig{Name: "blocked", URL: server.URL},
+	src, err := NewRSSSource(SourceConfig{Name: "blocked", URL: server.URL, Kind: "rss", AllowPrivate: true},
 		WithBackoff(time.Millisecond, 5*time.Millisecond))
 	if err != nil {
 		t.Fatal(err)
@@ -192,7 +192,7 @@ func TestNewRSSSourceValidation(t *testing.T) {
 	if _, err := NewRSSSource(SourceConfig{URL: "https://example.com/feed"}); err == nil {
 		t.Error("missing name accepted")
 	}
-	if _, err := NewRSSSource(SourceConfig{Name: "x", URL: "not-a-url"}); err == nil {
+	if _, err := NewRSSSource(SourceConfig{Name: "x", URL: "not-a-url", Kind: "rss", AllowPrivate: true}); err == nil {
 		t.Error("invalid URL accepted")
 	}
 }

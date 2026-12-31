@@ -117,8 +117,12 @@ curl 'http://localhost:8080/healthz'
 SSE events are framed `id: <signal_id>`, `event: signal.created`,
 `data: <Signal JSON>`, with a `: heartbeat` comment every 15s. List/item
 responses carry `ETag` + `Cache-Control`; send `If-None-Match` for `304`.
-Set `NEWSPULSE_API_KEY` to require an `X-API-Key` header on `/v1/*`
-(`/healthz` stays open). Full contract: [`openapi.yaml`](openapi.yaml)
+The service binds **127.0.0.1 by default**. Set `NEWSPULSE_API_KEY` to
+require an `X-API-Key` header on `/v1/*` (`/healthz` stays open);
+binding beyond loopback without a key is refused unless you explicitly
+set `NEWSPULSE_ALLOW_INSECURE=1`. Authenticated responses are
+`Cache-Control: private`; requests are rate-limited per IP and SSE
+connections are capped. Full contract: [`openapi.yaml`](openapi.yaml)
 and [`asyncapi.yaml`](asyncapi.yaml).
 
 Docker:
@@ -126,6 +130,7 @@ Docker:
 ```bash
 docker build -t newspulse .
 docker run -p 8080:8080 -v newspulse-data:/data \
+  -e NEWSPULSE_API_KEY=<redacted> \
   -v "$PWD/config.yaml:/config.yaml:ro" newspulse -config /config.yaml
 ```
 
@@ -229,15 +234,17 @@ Flags > environment > config file > defaults. See
 
 | Setting | Flag | Env | Default |
 | --- | --- | --- | --- |
-| Listen address | `-addr` | `NEWSPULSE_ADDR` | `:8080` |
+| Listen address | `-addr` | `NEWSPULSE_ADDR` | `127.0.0.1:8080` |
 | SQLite path | `-db` | `NEWSPULSE_DB` | `newspulse.db` |
 | Config file | `-config` | `NEWSPULSE_CONFIG` | — |
 | Poll interval | `-poll` | `NEWSPULSE_POLL_INTERVAL` | `5m` (min `10s`) |
-| API key | — | `NEWSPULSE_API_KEY` | unset (open) |
+| API key | — | `NEWSPULSE_API_KEY` | unset (loopback only; required beyond it) |
 | Feed sources | — | `NEWSPULSE_FEEDS` (`name\|url,…`) or `NEWSPULSE_SOURCES_JSON` | from config file |
 | Respect robots.txt | — | `NEWSPULSE_RESPECT_ROBOTS` | `true` |
-| User-Agent | — | `NEWSPULSE_USER_AGENT` | `newspulse/0.1 (+…)` |
+| User-Agent | — | `NEWSPULSE_USER_AGENT` | `newspulse/0.2 (+…)` |
 | LLM tagger | — | `NEWSPULSE_TAGGER_URL` (+ `_API_KEY`) | rule tagger only |
+| Retention | — | `NEWSPULSE_RETENTION_DAYS` | `0` (keep all evidence) |
+| Private feed URLs | — | `NEWSPULSE_ALLOW_PRIVATE_FEEDS` | `false` (SSRF guard) |
 | Company universe file | — | `NEWSPULSE_COMPANIES_FILE` | seed dictionary + generic extraction |
 
 Feed URLs live in config, never in code. The shipped example config

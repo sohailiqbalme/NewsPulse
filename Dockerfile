@@ -1,7 +1,10 @@
 # newspulsed — generalized evidence-only stock-news scraper service.
 # Build:  docker build -t newspulse .
 # Run:    docker run -p 8080:8080 -v newspulse-data:/data \
-#           -e NEWSPULSE_FEEDS='brecorder_rss|https://example.com/feed' newspulse
+#           -e NEWSPULSE_API_KEY=<redacted> \
+#           -v "$PWD/config.yaml:/config.yaml:ro" newspulse -config /config.yaml
+# Binding :8080 without an API key is refused unless
+# NEWSPULSE_ALLOW_INSECURE=1 is set explicitly.
 
 FROM golang:1.26-alpine AS build
 # gcc + musl-dev: the SQLite driver (mattn/go-sqlite3) uses cgo.
@@ -12,7 +15,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/newspulsed ./cmd/newspulsed
 
-FROM alpine:3.20
+FROM alpine:3.22
 RUN apk add --no-cache ca-certificates \
  && addgroup -S newspulse && adduser -S newspulse -G newspulse \
  && mkdir -p /data && chown newspulse:newspulse /data

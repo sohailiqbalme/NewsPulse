@@ -143,6 +143,9 @@ type RawItem struct {
 }
 
 // Signal converts the raw item into an untagged Signal with identity set.
+// An item with no publication date hashes with a zero date, so re-fetching
+// the same undated article dedupes instead of creating a new record every
+// poll (F01); PublishedAt then falls back to FetchedAt for display only.
 func (r RawItem) Signal() Signal {
 	sig := Signal{
 		Source:         r.Source,
@@ -158,6 +161,9 @@ func (r RawItem) Signal() Signal {
 		Categories:     r.Categories,
 	}
 	EnsureIdentity(&sig)
+	if sig.PublishedAt.IsZero() {
+		sig.PublishedAt = sig.FetchedAt
+	}
 	return sig.Normalize()
 }
 
@@ -178,6 +184,9 @@ type SourceConfig struct {
 	// Homepage is the publisher's main site URL (provenance/evidence).
 	Homepage  string `json:"homepage,omitempty" yaml:"homepage,omitempty"`
 	UserAgent string `json:"user_agent,omitempty" yaml:"user_agent,omitempty"`
+	// AllowPrivate permits feed URLs resolving to private/loopback
+	// addresses (local dev feeds). Default false: SSRF guard (S06).
+	AllowPrivate bool `json:"allow_private,omitempty" yaml:"allow_private,omitempty"`
 }
 
 // PollInterval returns the configured per-source poll interval, or zero.

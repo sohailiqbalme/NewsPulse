@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -34,6 +35,9 @@ type Store interface {
 	// with ID afterID, in insertion order. It backs SSE Last-Event-ID
 	// replay. An unknown afterID returns ErrNotFound.
 	ListAfter(ctx context.Context, afterID string, limit int) ([]Signal, error)
+	// Prune deletes signals published before the cutoff and returns how
+	// many were removed. Retention is operator opt-in only.
+	Prune(ctx context.Context, before time.Time) (int64, error)
 	// Close releases store resources.
 	Close() error
 }
@@ -44,19 +48,32 @@ func encodeCursor(sig Signal) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
+// ErrInvalidCursor is returned for malformed pagination cursors. The API
+// layer maps it to HTTP 400, never 500 (F03).
+var ErrInvalidCursor = errors.New("newspulse: invalid cursor")
+
+// ValidateCursor reports whether cursor is well-formed (empty is valid).
+func ValidateCursor(cursor string) error {
+	if cursor == "" {
+		return nil
+	}
+	_, _, err := decodeCursor(cursor)
+	return err
+}
+
 // decodeCursor parses a cursor produced by encodeCursor.
 func decodeCursor(cursor string) (publishedAt time.Time, id string, err error) {
 	raw, err := base64.RawURLEncoding.DecodeString(cursor)
 	if err != nil {
-		return time.Time{}, "", fmt.Errorf("newspulse: invalid cursor")
+		return time.Time{}, "", ErrInvalidCursor
 	}
 	nanosStr, id, ok := strings.Cut(string(raw), "|")
 	if !ok || id == "" {
-		return time.Time{}, "", fmt.Errorf("newspulse: invalid cursor")
+		return time.Time{}, "", ErrInvalidCursor
 	}
 	nanos, err := strconv.ParseInt(nanosStr, 10, 64)
 	if err != nil {
-		return time.Time{}, "", fmt.Errorf("newspulse: invalid cursor")
+		return time.Time{}, "", ErrInvalidCursor
 	}
 	return time.Unix(0, nanos).UTC(), id, nil
 }
@@ -198,6 +215,26 @@ func (m *MemoryStore) ListAfter(_ context.Context, afterID string, limit int) ([
 }
 
 // Close implements Store. It is a no-op for the memory store.
+// Prune implements Store.
+func (m *MemoryStore) Prune(_ context.Context, before time.Time) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var removed int64
+	kept := m.sequence[:0]
+	for _, hash := range m.sequence {
+		sig := m.byHash[hash]
+		if sig.PublishedAt.Before(before) {
+			delete(m.byHash, hash)
+			delete(m.byID, sig.ID)
+			removed++
+			continue
+		}
+		kept = append(kept, hash)
+	}
+	m.sequence = kept
+	return removed, nil
+}
+
 func (m *MemoryStore) Close() error { return nil }
 
 // --- SQLite store ---
@@ -372,11 +409,6 @@ func (s *SQLiteStore) List(ctx context.Context, filter Filter) ([]Signal, string
 			"EXISTS (SELECT 1 FROM json_each(signals.tags) AS jt WHERE lower(jt.value) = lower(?))")
 		args = append(args, filter.Tag)
 	}
-	if filter.Tag != "" {
-		where = append(where,
-			"EXISTS (SELECT 1 FROM json_each(signals.tags) AS jt WHERE lower(jt.value) = lower(?))")
-		args = append(args, filter.Tag)
-	}
 	if filter.Cursor != "" {
 		cursorTime, cursorID, err := decodeCursor(filter.Cursor)
 		if err != nil {
@@ -471,6 +503,16 @@ func (s *SQLiteStore) ListAfter(ctx context.Context, afterID string, limit int) 
 }
 
 // Close implements Store.
+// Prune implements Store.
+func (s *SQLiteStore) Prune(ctx context.Context, before time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM signals WHERE published_at < ?`, formatTime(before))
+	if err != nil {
+		return 0, fmt.Errorf("newspulse: prune signals: %w", err)
+	}
+	return res.RowsAffected()
+}
+
 func (s *SQLiteStore) Close() error { return s.db.Close() }
 
 // formatTime renders a fixed-width UTC timestamp so lexicographic ordering

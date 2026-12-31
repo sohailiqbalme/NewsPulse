@@ -191,19 +191,20 @@ class NewsPulseClient:
         self.timeout = timeout
 
     # -- internals -----------------------------------------------------
+    _DEFAULT_TIMEOUT = object()  # sentinel: None must mean "no timeout" (F02)
+
     def _request(self, path: str, *, accept: str = "application/json",
                  extra_headers: Optional[Mapping[str, str]] = None,
-                 timeout: Optional[float] = None):
-        headers = {"Accept": accept, "User-Agent": "newspulse-python/0.1.0"}
+                 timeout: Any = _DEFAULT_TIMEOUT):
+        headers = {"Accept": accept, "User-Agent": "newspulse-python/0.2.0"}
         if self.api_key:
             headers["X-API-Key"] = self.api_key
         if extra_headers:
             headers.update(extra_headers)
         request = urllib.request.Request(self.base_url + path, headers=headers)
         try:
-            return urllib.request.urlopen(
-                request, timeout=self.timeout if timeout is None else timeout
-            )
+            effective = self.timeout if timeout is self._DEFAULT_TIMEOUT else timeout
+            return urllib.request.urlopen(request, timeout=effective)
         except urllib.error.HTTPError as exc:
             message = exc.reason or f"HTTP {exc.code}"
             try:

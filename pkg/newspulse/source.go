@@ -8,6 +8,7 @@ import (
 	"html"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -22,7 +23,7 @@ import (
 // DefaultUserAgent identifies newspulse to feed publishers. Operators should
 // keep an identifying User-Agent (ideally with a contact URL) so publishers
 // can reach them instead of silently blocking the poller.
-const DefaultUserAgent = "newspulse/0.1 (+https://github.com/sohailiqbalme/NewsPulse)"
+const DefaultUserAgent = "newspulse/0.2 (+https://github.com/sohailiqbalme/NewsPulse)"
 
 // Source is one catalyst feed. Implementations must be safe for sequential
 // Fetch calls from a single Engine goroutine; the Engine never fetches the
@@ -58,12 +59,98 @@ func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("newspulse: feed %s returned HTTP %d", e.URL, e.StatusCode)
 }
 
+// RedactURL strips credentials (userinfo) from a URL so feed URLs can be
+// logged safely (S07). Unparseable URLs return a fixed placeholder.
+func RedactURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	return u.String()
+}
+
+// isBlockedIP reports whether ip is private, loopback, link-local or
+// otherwise not a public destination (SSRF guard, S06). The cloud
+// metadata address 169.254.169.254 is link-local and always blocked
+// unless private feeds are explicitly allowed.
+func isBlockedIP(ip net.IP) bool {
+	return ip == nil || ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified()
+}
+
+// validateFeedURL enforces scheme and destination rules for a feed URL.
+func validateFeedURL(raw string, allowPrivate bool) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("newspulse: invalid feed URL %q", RedactURL(raw))
+	}
+	if !allowPrivate {
+		if ip := net.ParseIP(u.Hostname()); ip != nil && isBlockedIP(ip) {
+			return fmt.Errorf("newspulse: feed URL %q resolves to a non-public address (set allow_private for local feeds)", RedactURL(raw))
+		}
+	}
+	return nil
+}
+
+// guardedClient builds an HTTP client with redirect limits, per-redirect
+// destination validation, and a dialer that rejects non-public resolved
+// IPs (DNS-rebinding defence) unless private feeds are allowed.
+func guardedClient(allowPrivate bool, timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          20,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	if !allowPrivate {
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var lastErr error
+			for _, ipa := range ips {
+				if isBlockedIP(ipa.IP) {
+					return nil, fmt.Errorf("newspulse: %s resolves to non-public address %s (set allow_private for local feeds)", host, ipa.IP)
+				}
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ipa.IP.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		}
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("newspulse: too many feed redirects")
+			}
+			return validateFeedURL(req.URL.String(), allowPrivate)
+		},
+	}
+}
+
 // RSSSource fetches and parses one RSS/Atom feed with conditional requests
 // (ETag / If-Modified-Since), jittered retry backoff on 429/5xx, and an
 // optional robots.txt check hook.
 type RSSSource struct {
 	cfg          SourceConfig
 	client       *http.Client
+	allowPrivate bool
 	userAgent    string
 	robots       RobotsChecker
 	maxRetries   int
@@ -106,6 +193,12 @@ func WithRobotsChecker(rc RobotsChecker) RSSOption {
 	return func(s *RSSSource) { s.robots = rc }
 }
 
+// WithAllowPrivateFeeds permits private/loopback feed destinations
+// (local development feeds). Default false (SSRF guard, S06).
+func WithAllowPrivateFeeds(allow bool) RSSOption {
+	return func(s *RSSSource) { s.allowPrivate = allow }
+}
+
 // WithMaxRetries sets how many times a 429/5xx response is retried within a
 // single Fetch (default 2). 403 is never retried inline.
 func WithMaxRetries(n int) RSSOption {
@@ -134,9 +227,8 @@ func NewRSSSource(cfg SourceConfig, opts ...RSSOption) (*RSSSource, error) {
 	if strings.TrimSpace(cfg.Name) == "" {
 		return nil, errors.New("newspulse: source name is required")
 	}
-	u, err := url.Parse(strings.TrimSpace(cfg.URL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("newspulse: source %q has invalid feed URL %q", cfg.Name, cfg.URL)
+	if err := validateFeedURL(cfg.URL, cfg.AllowPrivate); err != nil {
+		return nil, fmt.Errorf("newspulse: source %q: %w", cfg.Name, err)
 	}
 	cfg.Enabled = true
 	if cfg.Kind == "" {
@@ -144,7 +236,8 @@ func NewRSSSource(cfg SourceConfig, opts ...RSSOption) (*RSSSource, error) {
 	}
 	s := &RSSSource{
 		cfg:          cfg,
-		client:       &http.Client{Timeout: 30 * time.Second},
+		allowPrivate: cfg.AllowPrivate,
+		client:       guardedClient(cfg.AllowPrivate, 30*time.Second),
 		userAgent:    DefaultUserAgent,
 		maxRetries:   2,
 		backoffBase:  500 * time.Millisecond,
@@ -161,6 +254,14 @@ func NewRSSSource(cfg SourceConfig, opts ...RSSOption) (*RSSSource, error) {
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.allowPrivate != cfg.AllowPrivate {
+		// Option changed the guard after construction: rebuild the
+		// default client unless the caller supplied their own.
+		s.client = guardedClient(s.allowPrivate, 30*time.Second)
+		if err := validateFeedURL(cfg.URL, s.allowPrivate); err != nil {
+			return nil, fmt.Errorf("newspulse: source %q: %w", cfg.Name, err)
+		}
+	}
 	return s, nil
 }
 
@@ -172,6 +273,9 @@ func (s *RSSSource) Config() SourceConfig { return s.cfg }
 
 // Enabled reports whether the Engine should poll this source.
 func (s *RSSSource) Enabled() bool { return s.cfg.Enabled }
+
+// PollInterval returns the per-source poll interval from config (F04).
+func (s *RSSSource) PollInterval() time.Duration { return s.cfg.PollInterval() }
 
 // SetEnabled enables or disables polling of this source.
 func (s *RSSSource) SetEnabled(enabled bool) { s.cfg.Enabled = enabled }
@@ -250,7 +354,7 @@ func (s *RSSSource) fetchOnce(ctx context.Context) (items []RawItem, retryable b
 	resp, err := s.client.Do(req)
 	if err != nil {
 		// Network errors are retryable within the attempt budget.
-		return nil, true, fmt.Errorf("newspulse: fetch %s: %w", s.cfg.URL, err)
+		return nil, true, fmt.Errorf("newspulse: fetch %s: %w", RedactURL(s.cfg.URL), err)
 	}
 	defer resp.Body.Close()
 
@@ -259,7 +363,7 @@ func (s *RSSSource) fetchOnce(ctx context.Context) (items []RawItem, retryable b
 		return nil, false, nil
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		statusErr := &HTTPStatusError{StatusCode: resp.StatusCode, URL: s.cfg.URL}
+		statusErr := &HTTPStatusError{StatusCode: resp.StatusCode, URL: RedactURL(s.cfg.URL)}
 		if d := parseRetryAfter(resp.Header.Get("Retry-After"), s.now()); d > 0 {
 			return nil, true, &retryAfterError{delay: d, err: statusErr}
 		}
@@ -268,20 +372,20 @@ func (s *RSSSource) fetchOnce(ctx context.Context) (items []RawItem, retryable b
 		// Includes 403: a block is a backoff event for the Engine, not
 		// something to hammer with inline retries.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, false, &HTTPStatusError{StatusCode: resp.StatusCode, URL: s.cfg.URL}
+		return nil, false, &HTTPStatusError{StatusCode: resp.StatusCode, URL: RedactURL(s.cfg.URL)}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, s.maxBodyBytes+1))
 	if err != nil {
-		return nil, true, fmt.Errorf("newspulse: read %s: %w", s.cfg.URL, err)
+		return nil, true, fmt.Errorf("newspulse: read %s: %w", RedactURL(s.cfg.URL), err)
 	}
 	if int64(len(body)) > s.maxBodyBytes {
-		return nil, false, fmt.Errorf("newspulse: feed %s exceeds %d bytes", s.cfg.URL, s.maxBodyBytes)
+		return nil, false, fmt.Errorf("newspulse: feed %s exceeds %d bytes", RedactURL(s.cfg.URL), s.maxBodyBytes)
 	}
 
 	feed, err := s.parser.Parse(bytes.NewReader(body))
 	if err != nil {
-		return nil, false, fmt.Errorf("newspulse: parse feed %s: %w", s.cfg.URL, err)
+		return nil, false, fmt.Errorf("newspulse: parse feed %s: %w", RedactURL(s.cfg.URL), err)
 	}
 
 	// Only remember validators after a successful parse, so a broken body
@@ -301,6 +405,12 @@ func (s *RSSSource) fetchOnce(ctx context.Context) (items []RawItem, retryable b
 		headline := collapseSpace(stripHTML(item.Title))
 		link := strings.TrimSpace(item.Link)
 		if headline == "" || link == "" {
+			continue
+		}
+		// Evidence links must be web URLs (S09): never store
+		// javascript:, data: or other dangerous schemes.
+		if u, err := url.Parse(link); err != nil ||
+			(u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			continue
 		}
 		published := item.Published

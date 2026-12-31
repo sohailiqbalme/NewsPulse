@@ -245,3 +245,92 @@ sources:
 		t.Fatalf("built sources = %v", sources)
 	}
 }
+
+// Audit regression tests (2026-12-31, commit 20e3bea).
+
+// S01: authenticated responses are private-cache only; unauthenticated
+// local responses may be public.
+func TestAuthenticatedCacheIsPrivate(t *testing.T) {
+	srv, store, _ := testServer(t, "test-key")
+	seedSignal(t, store, "Systems Limited lays off employees",
+		time.Date(2026, 12, 31, 4, 15, 0, 0, time.UTC))
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/signals", nil)
+	req.Header.Set("X-API-Key", "test-key")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if cc := resp.Header.Get("Cache-Control"); cc != "private, max-age=30" {
+		t.Fatalf("Cache-Control = %q, want private", cc)
+	}
+}
+
+// F03: invalid cursor is a 400, never a 500.
+func TestInvalidCursorIs400(t *testing.T) {
+	srv, _, _ := testServer(t, "")
+	resp, err := http.Get(srv.URL + "/v1/signals?cursor=!!bad!!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+}
+
+// S02: non-loopback bind without an API key is refused.
+func TestBindSecurity(t *testing.T) {
+	if err := checkBindSecurity(config{Addr: "127.0.0.1:8080"}); err != nil {
+		t.Fatalf("loopback refused: %v", err)
+	}
+	if err := checkBindSecurity(config{Addr: ":8080"}); err == nil {
+		t.Fatal("all-interfaces unauthenticated bind accepted")
+	}
+	if err := checkBindSecurity(config{Addr: "0.0.0.0:8080", APIKey: "k"}); err != nil {
+		t.Fatalf("authenticated bind refused: %v", err)
+	}
+	if err := checkBindSecurity(config{Addr: "0.0.0.0:8080", AllowInsecure: true}); err != nil {
+		t.Fatalf("explicit insecure opt-in refused: %v", err)
+	}
+}
+
+// S03: per-IP rate limiting kicks in.
+func TestRateLimiter(t *testing.T) {
+	limiter := newRateLimiter()
+	allowed := 0
+	for i := 0; i < 200; i++ {
+		if limiter.allow("203.0.113.7") {
+			allowed++
+		}
+	}
+	if allowed > 61 {
+		t.Fatalf("allowed %d burst requests, want <= 61", allowed)
+	}
+	if !limiter.allow("198.51.100.9") {
+		t.Fatal("different IP incorrectly limited")
+	}
+}
+
+// F08: per-source User-Agent wins over the global one.
+func TestPerSourceUserAgentWins(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config{
+		UserAgent: "global-agent",
+		Sources: []newspulse.SourceConfig{{
+			Name: "x", URL: "https://example.com/feed", Kind: "rss",
+			Enabled: true, UserAgent: "per-source-agent",
+		}},
+	}
+	sources := buildSources(cfg, logger)
+	if len(sources) != 1 {
+		t.Fatalf("sources = %d", len(sources))
+	}
+	rss, ok := sources[0].(*newspulse.RSSSource)
+	if !ok {
+		t.Fatalf("source type %T", sources[0])
+	}
+	if rss.Config().UserAgent != "per-source-agent" {
+		t.Fatalf("config UA = %q", rss.Config().UserAgent)
+	}
+}
