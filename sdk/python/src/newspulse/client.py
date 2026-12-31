@@ -95,6 +95,25 @@ def _parse_datetime(value: str) -> datetime:
 
 
 @dataclass(frozen=True)
+class Provenance:
+    """One additional publisher sighting of a signal."""
+
+    source: str
+    source_type: str
+    url: str
+    fetched_at: datetime
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "Provenance":
+        return cls(
+            source=str(data.get("source", "")),
+            source_type=str(data.get("source_type", "news")),
+            url=str(data.get("url", "")),
+            fetched_at=_parse_datetime(str(data["fetched_at"])),
+        )
+
+
+@dataclass(frozen=True)
 class Signal:
     """Canonical newspulse evidence record (see schemas/signal.json).
 
@@ -115,6 +134,10 @@ class Signal:
     tags: Sequence[str] = field(default_factory=tuple)
     entities: Sequence[Entity] = field(default_factory=tuple)
     categories: Sequence[str] = field(default_factory=tuple)
+    #: True when published_at is the fetch time, not the publisher's (R13).
+    published_at_estimated: bool = False
+    #: Other publishers that carried the same article (R14).
+    also_seen_in: Sequence["Provenance"] = field(default_factory=tuple)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Signal":
@@ -132,6 +155,10 @@ class Signal:
             tags=tuple(data.get("tags") or ()),
             entities=tuple(Entity.from_dict(e) for e in (data.get("entities") or ())),
             categories=tuple(data.get("categories") or ()),
+            published_at_estimated=bool(data.get("published_at_estimated")),
+            also_seen_in=tuple(
+                Provenance.from_dict(item) for item in (data.get("also_seen_in") or ())
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:

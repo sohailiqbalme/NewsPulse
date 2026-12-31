@@ -169,7 +169,7 @@ func TestRobotsChecker(t *testing.T) {
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
-	checker := DefaultRobotsChecker(nil, "")
+	checker := DefaultRobotsCheckerFor(true, "") // httptest is loopback
 	if err := checker(context.Background(), server.URL+"/feed"); err != nil {
 		t.Errorf("public feed blocked: %v", err)
 	}

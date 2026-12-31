@@ -76,12 +76,27 @@ type Signal struct {
 	Headline       string    `json:"headline"`
 	Summary        string    `json:"summary"`
 	PublishedAt    time.Time `json:"published_at"`
-	FetchedAt      time.Time `json:"fetched_at"`
-	URL            string    `json:"url"` // article link = evidence
-	ContentHash    string    `json:"content_hash"`
-	Tags           []string  `json:"tags"`     // factual topic tags, incl. company:<ticker>
-	Entities       []Entity  `json:"entities"` // companies mentioned
-	Categories     []string  `json:"categories"`
+	// PublishedAtEstimated is true when the feed gave no publication
+	// date and PublishedAt is the fetch time (R13) — consumers must not
+	// treat it as the publisher's timestamp.
+	PublishedAtEstimated bool      `json:"published_at_estimated"`
+	FetchedAt            time.Time `json:"fetched_at"`
+	URL                  string    `json:"url"` // article link = evidence
+	ContentHash          string    `json:"content_hash"`
+	Tags                 []string  `json:"tags"`     // factual topic tags, incl. company:<ticker>
+	Entities             []Entity  `json:"entities"` // companies mentioned
+	Categories           []string  `json:"categories"`
+	// AlsoSeenIn lists other publishers that carried the same article
+	// (cross-feed duplicates keep every provenance, R14).
+	AlsoSeenIn []Provenance `json:"also_seen_in"`
+}
+
+// Provenance is one additional publisher sighting of a signal.
+type Provenance struct {
+	Source     string    `json:"source"`
+	SourceType string    `json:"source_type"`
+	URL        string    `json:"url"`
+	FetchedAt  time.Time `json:"fetched_at"`
 }
 
 // MarshalJSON ensures slices render as [] rather than null.
@@ -96,6 +111,9 @@ func (s Signal) MarshalJSON() ([]byte, error) {
 	}
 	if aux.Categories == nil {
 		aux.Categories = []string{}
+	}
+	if aux.AlsoSeenIn == nil {
+		aux.AlsoSeenIn = []Provenance{}
 	}
 	return json.Marshal(aux)
 }
@@ -163,6 +181,7 @@ func (r RawItem) Signal() Signal {
 	EnsureIdentity(&sig)
 	if sig.PublishedAt.IsZero() {
 		sig.PublishedAt = sig.FetchedAt
+		sig.PublishedAtEstimated = true
 	}
 	return sig.Normalize()
 }

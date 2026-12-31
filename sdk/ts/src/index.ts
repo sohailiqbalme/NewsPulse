@@ -37,6 +37,14 @@ export interface Entity {
   sector?: string;
 }
 
+/** One additional publisher sighting of a signal. */
+export interface Provenance {
+  source: string;
+  source_type: SourceType;
+  url: string;
+  fetched_at: string;
+}
+
 /** Canonical newspulse evidence record (see schemas/signal.json). */
 export interface Signal {
   id: string;
@@ -55,6 +63,10 @@ export interface Signal {
   tags: string[];
   entities: Entity[];
   categories: string[];
+  /** True when published_at is fetch time, not the publisher's. */
+  published_at_estimated: boolean;
+  /** Other publishers that carried the same article. */
+  also_seen_in: Provenance[];
 }
 
 /** One page of GET /v1/signals. */

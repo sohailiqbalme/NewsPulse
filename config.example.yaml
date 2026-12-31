@@ -92,7 +92,7 @@ sources:
     poll_interval_seconds: 600
 
   - name: marketwatch_top
-    url: "http://feeds.marketwatch.com/marketwatch/topstories/"
+    url: "https://feeds.content.dowjones.io/public/rss/mw_topstories"
     homepage: "https://www.marketwatch.com/"
     kind: rss
     type: news
@@ -124,7 +124,7 @@ sources:
     poll_interval_seconds: 600
 
   - name: bbc_business
-    url: "http://feeds.bbci.co.uk/news/business/rss.xml"
+    url: "https://feeds.bbci.co.uk/news/business/rss.xml"
     homepage: "https://www.bbc.com/business"
     kind: rss
     type: news
@@ -240,3 +240,17 @@ sources:
     type: company
     enabled: false
     poll_interval_seconds: 900
+
+  # ---- Official disclosure adapter example (disabled) ----
+  # SEC EDGAR filings are official evidence. EDGAR requires an identifying
+  # User-Agent with contact info and fair-access limits (10 req/s max);
+  # set user_agent before enabling. Replace the CIK with the company you
+  # track (example: Apple Inc. CIK 0000320193).
+  - name: sec_edgar_example
+    url: "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000320193&type=&dateb=&owner=include&count=40&output=atom"
+    homepage: "https://www.sec.gov/edgar"
+    kind: rss
+    type: official
+    enabled: false
+    poll_interval_seconds: 900
+    user_agent: "newspulse/0.2 (contact: you@example.com)"

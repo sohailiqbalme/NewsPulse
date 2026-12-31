@@ -334,3 +334,49 @@ func TestPerSourceUserAgentWins(t *testing.T) {
 		t.Fatalf("config UA = %q", rss.Config().UserAgent)
 	}
 }
+
+// Re-audit regression tests (R03/R11).
+
+// R11: /readyz reports store + per-source health.
+func TestReadyEndpoint(t *testing.T) {
+	srv, _, engine := testServer(t, "", &fakeSource{})
+	if _, err := engine.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(srv.URL + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("readyz status = %d", resp.StatusCode)
+	}
+	var body struct {
+		Status  string `json:"status"`
+		Sources []struct {
+			Name          string `json:"name"`
+			LastSuccessAt string `json:"last_success_at"`
+		} `json:"sources"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Status != "ready" || len(body.Sources) != 1 || body.Sources[0].LastSuccessAt == "" {
+		t.Fatalf("readyz body = %+v", body)
+	}
+}
+
+// R03: X-Forwarded-For is ignored unless trustProxy is set.
+func TestClientIPTrustProxy(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/v1/signals", nil)
+	req.RemoteAddr = "203.0.113.7:1234"
+	req.Header.Set("X-Forwarded-For", "198.51.100.9, 10.0.0.1")
+	untrusted := &server{}
+	if got := untrusted.clientIP(req); got != "203.0.113.7" {
+		t.Fatalf("untrusted clientIP = %s, want peer address", got)
+	}
+	trusted := &server{trustProxy: true}
+	if got := trusted.clientIP(req); got != "198.51.100.9" {
+		t.Fatalf("trusted clientIP = %s, want XFF first hop", got)
+	}
+}

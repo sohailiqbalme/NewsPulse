@@ -118,6 +118,40 @@
       "example": "https://example.com/article",
       "format": "uri",
       "type": "string"
+    },
+    "published_at_estimated": {
+      "type": "boolean",
+      "description": "True when published_at is the fetch time because the feed gave no date."
+    },
+    "also_seen_in": {
+      "type": "array",
+      "description": "Other publishers that carried the same article.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "source_type",
+          "url",
+          "fetched_at"
+        ],
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "source_type": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "fetched_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      }
     }
   },
   "required": [
@@ -133,7 +167,9 @@
     "content_hash",
     "tags",
     "entities",
-    "categories"
+    "categories",
+    "published_at_estimated",
+    "also_seen_in"
   ],
   "title": "Signal",
   "type": "object"

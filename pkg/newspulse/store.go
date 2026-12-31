@@ -35,6 +35,12 @@ type Store interface {
 	// with ID afterID, in insertion order. It backs SSE Last-Event-ID
 	// replay. An unknown afterID returns ErrNotFound.
 	ListAfter(ctx context.Context, afterID string, limit int) ([]Signal, error)
+	// RecordSighting preserves an additional publisher provenance for an
+	// already-stored signal (cross-feed duplicate, R14). Unknown hashes
+	// (including retention tombstones) are ignored.
+	RecordSighting(ctx context.Context, contentHash string, sighting Provenance) error
+	// Ping reports store health for readiness checks (R11).
+	Ping(ctx context.Context) error
 	// Prune deletes signals published before the cutoff and returns how
 	// many were removed. Retention is operator opt-in only.
 	Prune(ctx context.Context, before time.Time) (int64, error)
@@ -121,17 +127,19 @@ func pageSignals(signals []Signal, filter Filter) ([]Signal, string, error) {
 // MemoryStore is a Store kept entirely in RAM. It suits embedding, tests
 // and short-lived tools; newspulsed uses SQLiteStore for durability.
 type MemoryStore struct {
-	mu       sync.RWMutex
-	byHash   map[string]Signal
-	byID     map[string]string // id -> content hash
-	sequence []string          // content hashes in insertion order
+	mu         sync.RWMutex
+	byHash     map[string]Signal
+	byID       map[string]string // id -> content hash
+	sequence   []string          // content hashes in insertion order
+	tombstones map[string]bool   // pruned hashes: never reprocess (R15)
 }
 
 // NewMemoryStore returns an empty in-memory store.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		byHash: map[string]Signal{},
-		byID:   map[string]string{},
+		byHash:     map[string]Signal{},
+		byID:       map[string]string{},
+		tombstones: map[string]bool{},
 	}
 }
 
@@ -141,7 +149,15 @@ func (m *MemoryStore) Upsert(_ context.Context, sig Signal) (bool, error) {
 	sig = sig.Normalize()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, exists := m.byHash[sig.ContentHash]; exists {
+	if m.tombstones[sig.ContentHash] {
+		return false, nil
+	}
+	if existing, exists := m.byHash[sig.ContentHash]; exists {
+		existing.AlsoSeenIn = appendSighting(existing, Provenance{
+			Source: sig.Source, SourceType: sig.SourceType,
+			URL: sig.URL, FetchedAt: sig.FetchedAt,
+		})
+		m.byHash[sig.ContentHash] = existing
 		return false, nil
 	}
 	m.byHash[sig.ContentHash] = sig
@@ -155,7 +171,35 @@ func (m *MemoryStore) Has(_ context.Context, contentHash string) (bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	_, ok := m.byHash[contentHash]
-	return ok, nil
+	return ok || m.tombstones[contentHash], nil
+}
+
+// RecordSighting implements Store.
+func (m *MemoryStore) RecordSighting(_ context.Context, contentHash string, sighting Provenance) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if sig, ok := m.byHash[contentHash]; ok {
+		sig.AlsoSeenIn = appendSighting(sig, sighting)
+		m.byHash[contentHash] = sig
+	}
+	return nil
+}
+
+// Ping implements Store.
+func (m *MemoryStore) Ping(context.Context) error { return nil }
+
+// appendSighting adds a provenance unless it duplicates the primary
+// publisher or an existing sighting.
+func appendSighting(sig Signal, sighting Provenance) []Provenance {
+	if sighting.Source == sig.Source && sighting.URL == sig.URL {
+		return sig.AlsoSeenIn
+	}
+	for _, existing := range sig.AlsoSeenIn {
+		if existing.Source == sighting.Source && existing.URL == sighting.URL {
+			return sig.AlsoSeenIn
+		}
+	}
+	return append(sig.AlsoSeenIn, sighting)
 }
 
 // Get implements Store.
@@ -226,6 +270,7 @@ func (m *MemoryStore) Prune(_ context.Context, before time.Time) (int64, error) 
 		if sig.PublishedAt.Before(before) {
 			delete(m.byHash, hash)
 			delete(m.byID, sig.ID)
+			m.tombstones[hash] = true
 			removed++
 			continue
 		}
@@ -259,6 +304,18 @@ CREATE TABLE IF NOT EXISTS signals (
 CREATE INDEX IF NOT EXISTS idx_signals_published ON signals (published_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_signals_source ON signals (source);
 CREATE INDEX IF NOT EXISTS idx_signals_hash ON signals (content_hash);
+CREATE TABLE IF NOT EXISTS signal_provenance (
+	signal_id   TEXT NOT NULL,
+	source      TEXT NOT NULL,
+	source_type TEXT NOT NULL DEFAULT 'news',
+	url         TEXT NOT NULL,
+	fetched_at  TEXT NOT NULL,
+	UNIQUE(signal_id, source, url)
+);
+CREATE TABLE IF NOT EXISTS pruned_hashes (
+	content_hash TEXT PRIMARY KEY,
+	pruned_at    TEXT NOT NULL
+);
 `
 
 // SQLiteStore is the durable Store used by newspulsed. Deduplication is
@@ -297,6 +354,11 @@ func NewSQLiteStore(db *sql.DB) (*SQLiteStore, error) {
 	if _, err := db.Exec(sqliteSchema); err != nil {
 		return nil, fmt.Errorf("newspulse: apply sqlite schema: %w", err)
 	}
+	// Additive migration for databases created before R13.
+	if _, err := db.Exec(`ALTER TABLE signals ADD COLUMN published_at_estimated INTEGER NOT NULL DEFAULT 0`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column") {
+		return nil, fmt.Errorf("newspulse: migrate sqlite schema: %w", err)
+	}
 	return &SQLiteStore{db: db}, nil
 }
 
@@ -316,14 +378,23 @@ func (s *SQLiteStore) Upsert(ctx context.Context, sig Signal) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if tombstoned, err := s.isTombstoned(ctx, sig.ContentHash); err != nil {
+		return false, err
+	} else if tombstoned {
+		return false, nil
+	}
+	estimated := 0
+	if sig.PublishedAtEstimated {
+		estimated = 1
+	}
 	res, err := s.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO signals
 			(id, content_hash, source, source_type, source_homepage, headline, summary,
-			 published_at, fetched_at, url, tags, entities, categories)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 published_at, published_at_estimated, fetched_at, url, tags, entities, categories)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sig.ID, sig.ContentHash, sig.Source, sig.SourceType, sig.SourceHomepage,
 		sig.Headline, sig.Summary,
-		formatTime(sig.PublishedAt), formatTime(sig.FetchedAt), sig.URL,
+		formatTime(sig.PublishedAt), estimated, formatTime(sig.FetchedAt), sig.URL,
 		string(tags), string(entities), string(categories))
 	if err != nil {
 		return false, fmt.Errorf("newspulse: upsert signal: %w", err)
@@ -332,7 +403,78 @@ func (s *SQLiteStore) Upsert(ctx context.Context, sig Signal) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if affected == 0 {
+		// Cross-feed duplicate: preserve this publisher (R14).
+		_ = s.RecordSighting(ctx, sig.ContentHash, Provenance{
+			Source: sig.Source, SourceType: sig.SourceType,
+			URL: sig.URL, FetchedAt: sig.FetchedAt,
+		})
+	}
 	return affected > 0, nil
+}
+
+func (s *SQLiteStore) isTombstoned(ctx context.Context, contentHash string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM pruned_hashes WHERE content_hash = ? LIMIT 1`, contentHash).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// RecordSighting implements Store.
+func (s *SQLiteStore) RecordSighting(ctx context.Context, contentHash string, sighting Provenance) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO signal_provenance (signal_id, source, source_type, url, fetched_at)
+		SELECT id, ?, ?, ?, ? FROM signals
+		WHERE content_hash = ? AND NOT (source = ? AND url = ?)`,
+		sighting.Source, sighting.SourceType, sighting.URL, formatTime(sighting.FetchedAt),
+		contentHash, sighting.Source, sighting.URL)
+	if err != nil {
+		return fmt.Errorf("newspulse: record sighting: %w", err)
+	}
+	return nil
+}
+
+// Ping implements Store.
+func (s *SQLiteStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
+// attachProvenance fills AlsoSeenIn for a page of signals in one query.
+func (s *SQLiteStore) attachProvenance(ctx context.Context, signals []Signal) error {
+	if len(signals) == 0 {
+		return nil
+	}
+	ids := make([]any, len(signals))
+	placeholders := make([]string, len(signals))
+	for i, sig := range signals {
+		ids[i] = sig.ID
+		placeholders[i] = "?"
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT signal_id, source, source_type, url, fetched_at FROM signal_provenance
+		 WHERE signal_id IN (`+strings.Join(placeholders, ",")+`) ORDER BY fetched_at`,
+		ids...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	byID := map[string]int{}
+	for i, sig := range signals {
+		byID[sig.ID] = i
+	}
+	for rows.Next() {
+		var signalID, fetched string
+		var prov Provenance
+		if err := rows.Scan(&signalID, &prov.Source, &prov.SourceType, &prov.URL, &fetched); err != nil {
+			return err
+		}
+		prov.FetchedAt, _ = time.Parse(time.RFC3339Nano, fetched)
+		if i, ok := byID[signalID]; ok {
+			signals[i].AlsoSeenIn = append(signals[i].AlsoSeenIn, prov)
+		}
+	}
+	return rows.Err()
 }
 
 // Has implements Store.
@@ -340,23 +482,25 @@ func (s *SQLiteStore) Has(ctx context.Context, contentHash string) (bool, error)
 	var one int
 	err := s.db.QueryRowContext(ctx,
 		`SELECT 1 FROM signals WHERE content_hash = ? LIMIT 1`, contentHash).Scan(&one)
-	if err == sql.ErrNoRows {
-		return false, nil
+	if err == nil {
+		return true, nil
 	}
-	if err != nil {
+	if err != sql.ErrNoRows {
 		return false, err
 	}
-	return true, nil
+	return s.isTombstoned(ctx, contentHash)
 }
 
-const signalColumns = `id, source, source_type, source_homepage, headline, summary, published_at, fetched_at, url, content_hash, tags, entities, categories`
+const signalColumns = `id, source, source_type, source_homepage, headline, summary, published_at, published_at_estimated, fetched_at, url, content_hash, tags, entities, categories`
 
 func scanSignal(scanner interface{ Scan(dest ...any) error }) (Signal, error) {
 	var sig Signal
 	var published, fetched, tags, entities, categories string
+	var estimated int
 	err := scanner.Scan(&sig.ID, &sig.Source, &sig.SourceType, &sig.SourceHomepage,
 		&sig.Headline, &sig.Summary,
-		&published, &fetched, &sig.URL, &sig.ContentHash, &tags, &entities, &categories)
+		&published, &estimated, &fetched, &sig.URL, &sig.ContentHash, &tags, &entities, &categories)
+	sig.PublishedAtEstimated = estimated != 0
 	if err != nil {
 		return Signal{}, err
 	}
@@ -381,7 +525,14 @@ func (s *SQLiteStore) Get(ctx context.Context, id string) (Signal, error) {
 	if err == sql.ErrNoRows {
 		return Signal{}, ErrNotFound
 	}
-	return sig, err
+	if err != nil {
+		return Signal{}, err
+	}
+	signals := []Signal{sig}
+	if err := s.attachProvenance(ctx, signals); err != nil {
+		return Signal{}, err
+	}
+	return signals[0], nil
 }
 
 // List implements Store. Tag/company/sector criteria are pushed into
@@ -464,6 +615,9 @@ func (s *SQLiteStore) List(ctx context.Context, filter Filter) ([]Signal, string
 		next = encodeCursor(signals[limit-1])
 		signals = signals[:limit]
 	}
+	if err := s.attachProvenance(ctx, signals); err != nil {
+		return nil, "", err
+	}
 	return signals, next, nil
 }
 
@@ -499,12 +653,31 @@ func (s *SQLiteStore) ListAfter(ctx context.Context, afterID string, limit int) 
 		}
 		out = append(out, sig)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.attachProvenance(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Close implements Store.
 // Prune implements Store.
 func (s *SQLiteStore) Prune(ctx context.Context, before time.Time) (int64, error) {
+	// Tombstone pruned hashes first (R15): evidence still sitting in a
+	// feed must not be reprocessed as new after retention deletes it.
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO pruned_hashes (content_hash, pruned_at)
+		SELECT content_hash, ? FROM signals WHERE published_at < ?`,
+		formatTime(time.Now()), formatTime(before)); err != nil {
+		return 0, fmt.Errorf("newspulse: tombstone pruned signals: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		DELETE FROM signal_provenance WHERE signal_id IN
+		(SELECT id FROM signals WHERE published_at < ?)`, formatTime(before)); err != nil {
+		return 0, fmt.Errorf("newspulse: prune provenance: %w", err)
+	}
 	res, err := s.db.ExecContext(ctx,
 		`DELETE FROM signals WHERE published_at < ?`, formatTime(before))
 	if err != nil {

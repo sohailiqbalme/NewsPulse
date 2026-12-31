@@ -99,7 +99,7 @@ codes on entities include `BANKING`, `POWER_IPP`, `OIL_GAS`,
 ## Quickstart: service
 
 ```bash
-cp config.example.yaml config.yaml   # 24 live-verified feeds, ready to run
+cp config.example.yaml config.yaml   # 27 configured feeds (23 enabled), live-verified
 go run ./cmd/newspulsed -config config.yaml
 ```
 
@@ -245,6 +245,7 @@ Flags > environment > config file > defaults. See
 | LLM tagger | — | `NEWSPULSE_TAGGER_URL` (+ `_API_KEY`) | rule tagger only |
 | Retention | — | `NEWSPULSE_RETENTION_DAYS` | `0` (keep all evidence) |
 | Private feed URLs | — | `NEWSPULSE_ALLOW_PRIVATE_FEEDS` | `false` (SSRF guard) |
+| Trusted reverse proxy | — | `NEWSPULSE_TRUST_PROXY` | `false` (X-Forwarded-For ignored) |
 | Company universe file | — | `NEWSPULSE_COMPANIES_FILE` | seed dictionary + generic extraction |
 
 Feed URLs live in config, never in code. The shipped example config

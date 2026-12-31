@@ -61,6 +61,7 @@ func TestSignalJSONMatchesSchema(t *testing.T) {
 		"headline": true, "summary": true, "published_at": true,
 		"fetched_at": true, "url": true, "content_hash": true,
 		"tags": true, "entities": true, "categories": true,
+		"published_at_estimated": true, "also_seen_in": true,
 	}
 	if len(required) != len(want) {
 		t.Fatalf("schema required = %v, want exactly %v", required, want)

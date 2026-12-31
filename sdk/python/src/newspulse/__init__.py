@@ -11,7 +11,7 @@ from .client import (
     Entity,
     NotFoundError,
     NewsPulseClient,
-    NewsPulseError,
+    NewsPulseError, Provenance,
     Signal,
     SignalPage,
 )
@@ -24,7 +24,7 @@ __all__ = [
     "Entity",
     "NotFoundError",
     "NewsPulseClient",
-    "NewsPulseError",
+    "NewsPulseError, Provenance",
     "Signal",
     "SignalPage",
     "__version__",

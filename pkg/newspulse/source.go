@@ -59,15 +59,63 @@ func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("newspulse: feed %s returned HTTP %d", e.URL, e.StatusCode)
 }
 
-// RedactURL strips credentials (userinfo) from a URL so feed URLs can be
-// logged safely (S07). Unparseable URLs return a fixed placeholder.
+// sensitiveQueryParams are query keys whose values must never reach logs
+// or errors (R01, OWASP logging guidance).
+var sensitiveQueryParams = map[string]bool{
+	"token": true, "access_token": true, "api_key": true, "apikey": true,
+	"key": true, "password": true, "passwd": true, "secret": true,
+	"auth": true, "authorization": true, "signature": true, "sig": true,
+	"session": true, "sessionid": true, "credential": true, "private_key": true,
+}
+
+// RedactURL strips credentials (userinfo) and sensitive query parameter
+// values from a URL so feed URLs can be logged safely (S07/R01).
+// Unparseable URLs return a fixed placeholder.
 func RedactURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
 		return "<invalid-url>"
 	}
 	u.User = nil
+	q := u.Query()
+	for key := range q {
+		if sensitiveQueryParams[strings.ToLower(key)] {
+			q.Set(key, "REDACTED")
+		}
+	}
+	u.RawQuery = q.Encode()
 	return u.String()
+}
+
+// sanitizeErr returns an error whose message has every occurrence of the
+// raw feed URL (and its sensitive parts) replaced by the redacted form.
+// Wrapped transport errors embed the full URL, query token included.
+func sanitizeErr(err error, rawURL string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	msg = strings.ReplaceAll(msg, rawURL, RedactURL(rawURL))
+	if u, perr := url.Parse(rawURL); perr == nil {
+		if u.User != nil {
+			if pw, ok := u.User.Password(); ok && pw != "" {
+				msg = strings.ReplaceAll(msg, pw, "REDACTED")
+			}
+		}
+		for key, vals := range u.Query() {
+			if sensitiveQueryParams[strings.ToLower(key)] {
+				for _, v := range vals {
+					if v != "" {
+						msg = strings.ReplaceAll(msg, v, "REDACTED")
+					}
+				}
+			}
+		}
+	}
+	if msg == err.Error() {
+		return err
+	}
+	return errors.New(msg)
 }
 
 // isBlockedIP reports whether ip is private, loopback, link-local or
@@ -354,7 +402,7 @@ func (s *RSSSource) fetchOnce(ctx context.Context) (items []RawItem, retryable b
 	resp, err := s.client.Do(req)
 	if err != nil {
 		// Network errors are retryable within the attempt budget.
-		return nil, true, fmt.Errorf("newspulse: fetch %s: %w", RedactURL(s.cfg.URL), err)
+		return nil, true, fmt.Errorf("newspulse: fetch %s: %w", RedactURL(s.cfg.URL), sanitizeErr(err, s.cfg.URL))
 	}
 	defer resp.Body.Close()
 
@@ -377,7 +425,7 @@ func (s *RSSSource) fetchOnce(ctx context.Context) (items []RawItem, retryable b
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, s.maxBodyBytes+1))
 	if err != nil {
-		return nil, true, fmt.Errorf("newspulse: read %s: %w", RedactURL(s.cfg.URL), err)
+		return nil, true, fmt.Errorf("newspulse: read %s: %w", RedactURL(s.cfg.URL), sanitizeErr(err, s.cfg.URL))
 	}
 	if int64(len(body)) > s.maxBodyBytes {
 		return nil, false, fmt.Errorf("newspulse: feed %s exceeds %d bytes", RedactURL(s.cfg.URL), s.maxBodyBytes)
@@ -500,8 +548,19 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 //
 // Results are not cached; wrap it if a deployment polls very frequently.
 func DefaultRobotsChecker(client *http.Client, userAgent string) RobotsChecker {
+	return defaultRobotsChecker(client, userAgent, false)
+}
+
+// DefaultRobotsCheckerFor is DefaultRobotsChecker with the same outbound
+// destination policy as the feed client (R02): private/loopback robots
+// hosts are refused unless allowPrivate is set for local dev feeds.
+func DefaultRobotsCheckerFor(allowPrivate bool, userAgent string) RobotsChecker {
+	return defaultRobotsChecker(nil, userAgent, allowPrivate)
+}
+
+func defaultRobotsChecker(client *http.Client, userAgent string, allowPrivate bool) RobotsChecker {
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = guardedClient(allowPrivate, 10*time.Second)
 	}
 	if userAgent == "" {
 		userAgent = DefaultUserAgent
@@ -509,7 +568,7 @@ func DefaultRobotsChecker(client *http.Client, userAgent string) RobotsChecker {
 	return func(ctx context.Context, rawURL string) error {
 		u, err := url.Parse(rawURL)
 		if err != nil || u.Host == "" {
-			return fmt.Errorf("newspulse: invalid URL %q", rawURL)
+			return fmt.Errorf("newspulse: invalid URL %q", RedactURL(rawURL))
 		}
 		robotsURL := u.Scheme + "://" + u.Host + "/robots.txt"
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, robotsURL, nil)
@@ -535,7 +594,7 @@ func DefaultRobotsChecker(client *http.Client, userAgent string) RobotsChecker {
 			path = "/"
 		}
 		if !robotsAllows(string(body), path) {
-			return fmt.Errorf("%w: %s", ErrRobotsDisallowed, rawURL)
+			return fmt.Errorf("%w: %s", ErrRobotsDisallowed, RedactURL(rawURL))
 		}
 		return nil
 	}

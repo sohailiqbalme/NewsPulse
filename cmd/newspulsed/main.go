@@ -94,6 +94,7 @@ type config struct {
 	RetentionDays     int
 	AllowPrivateFeeds bool
 	AllowInsecure     bool
+	TrustProxy        bool
 }
 
 func envOr(key, fallback string) string {
@@ -172,6 +173,13 @@ func loadConfig(args []string) (config, error) {
 			return config{}, fmt.Errorf("NEWSPULSE_ALLOW_PRIVATE_FEEDS: %w", err)
 		}
 		cfg.AllowPrivateFeeds = b
+	}
+	if v := os.Getenv("NEWSPULSE_TRUST_PROXY"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return config{}, fmt.Errorf("NEWSPULSE_TRUST_PROXY: %w", err)
+		}
+		cfg.TrustProxy = b
 	}
 	if v := os.Getenv("NEWSPULSE_ALLOW_INSECURE"); v != "" {
 		b, err := strconv.ParseBool(v)
@@ -279,7 +287,7 @@ func buildSources(cfg config, logger *slog.Logger) []newspulse.Source {
 		opts := []newspulse.RSSOption{newspulse.WithUserAgent(ua)}
 		if cfg.RespectRobots {
 			opts = append(opts, newspulse.WithRobotsChecker(
-				newspulse.DefaultRobotsChecker(nil, ua)))
+				newspulse.DefaultRobotsCheckerFor(sc.AllowPrivate, ua)))
 		}
 		src, err := newspulse.NewRSSSource(sc, opts...)
 		if err != nil {
@@ -328,8 +336,9 @@ type server struct {
 	logger *slog.Logger
 	// limiter caps request rate per client IP (S03); streams caps
 	// concurrent SSE connections.
-	limiter *rateLimiter
-	streams atomic.Int64
+	limiter    *rateLimiter
+	streams    atomic.Int64
+	trustProxy bool
 }
 
 // rateLimiter is a per-IP token bucket: burst 60, refill 5/s (300/min).
@@ -364,6 +373,23 @@ func (l *rateLimiter) allow(ip string) bool {
 	}
 	b, ok := l.buckets[ip]
 	if !ok {
+		if len(l.buckets) >= 10000 {
+			// Strict capacity (R03): evict the stalest bucket; if the
+			// map is still full of active clients, fail closed for
+			// new IPs rather than growing without bound.
+			var stalest string
+			var stalestAt time.Time
+			for k, candidate := range l.buckets {
+				if stalest == "" || candidate.last.Before(stalestAt) {
+					stalest, stalestAt = k, candidate.last
+				}
+			}
+			if now.Sub(stalestAt) > time.Minute {
+				delete(l.buckets, stalest)
+			} else {
+				return false
+			}
+		}
 		b = &tokenBucket{tokens: 60, last: now}
 		l.buckets[ip] = b
 	}
@@ -379,7 +405,18 @@ func (l *rateLimiter) allow(ip string) bool {
 	return true
 }
 
-func clientIP(r *http.Request) string {
+// clientIP is the direct peer address. X-Forwarded-For is honoured only
+// when the operator declares a trusted reverse proxy (R03); otherwise a
+// client could spoof it to evade rate limiting.
+func (s *server) clientIP(r *http.Request) string {
+	if s.trustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			first, _, _ := strings.Cut(xff, ",")
+			if ip := net.ParseIP(strings.TrimSpace(first)); ip != nil {
+				return ip.String()
+			}
+		}
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
@@ -392,15 +429,16 @@ func clientIP(r *http.Request) string {
 func newHandler(srv *server) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", srv.handleHealth)
+	mux.HandleFunc("GET /readyz", srv.handleReady)
 	mux.HandleFunc("GET /v1/signals", srv.handleList)
 	mux.HandleFunc("GET /v1/signals/stream", srv.handleStream)
 	mux.HandleFunc("GET /v1/signals/{id}", srv.handleGet)
-	return srv.rateLimitMiddleware(srv.authMiddleware(mux))
+	return srv.rateLimitMiddleware(srv.authMiddleware(srv.writeDeadlineMiddleware(mux)))
 }
 
 func (s *server) rateLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/healthz" && !s.limiter.allow(clientIP(r)) {
+		if r.URL.Path != "/healthz" && !s.limiter.allow(s.clientIP(r)) {
 			w.Header().Set("Retry-After", "1")
 			writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
 			return
@@ -424,6 +462,33 @@ func (s *server) authMiddleware(next http.Handler) http.Handler {
 
 func (s *server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleReady reports ingestion readiness (R11): store reachable plus
+// per-source last poll/success/failure. 503 only when the store is down.
+func (s *server) handleReady(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.Ping(r.Context()); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"status": "not_ready", "store": "unavailable",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ready",
+		"store":   "ok",
+		"sources": s.engine.Health(),
+	})
+}
+
+// writeDeadlineMiddleware bounds every non-stream response write (R04).
+// SSE renews its own deadline per write inside handleStream.
+func (s *server) writeDeadlineMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/signals/stream" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func parseFilter(r *http.Request) (newspulse.Filter, error) {
@@ -540,10 +605,12 @@ func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
 			sentOrder = sentOrder[1:]
 		}
 	}
+	rc := http.NewResponseController(w)
 	send := func(sig newspulse.Signal) bool {
 		if sent[sig.ID] {
 			return true
 		}
+		_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
 		data, err := json.Marshal(sig)
 		if err != nil {
 			return true
@@ -595,6 +662,7 @@ func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-heartbeat.C:
+			_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
 			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
 				return
 			}
@@ -712,6 +780,7 @@ func run(args []string) error {
 		Handler: newHandler(&server{
 			store: store, engine: engine, apiKey: cfg.APIKey,
 			logger: logger, limiter: newRateLimiter(),
+			trustProxy: cfg.TrustProxy,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,

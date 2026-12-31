@@ -30,12 +30,63 @@ type Engine struct {
 	mu          sync.Mutex
 	failures    map[string]int
 	nextAllowed map[string]time.Time
+	health      map[string]*SourceHealth
 	// subsMu guards subscribers. publish holds the read lock while
 	// sending (non-blocking), unsubscribe holds the write lock while
 	// closing, so a send can never race a close (S04).
 	subsMu      sync.RWMutex
-	subscribers map[chan Signal]struct{}
+	subscribers map[chan Signal]*sync.Once
 	retention   time.Duration
+}
+
+// SourceHealth is one source's ingestion state for readiness (R11).
+type SourceHealth struct {
+	Name                string    `json:"name"`
+	Enabled             bool      `json:"enabled"`
+	LastPollAt          time.Time `json:"last_poll_at,omitempty"`
+	LastSuccessAt       time.Time `json:"last_success_at,omitempty"`
+	LastError           string    `json:"last_error,omitempty"`
+	ConsecutiveFailures int       `json:"consecutive_failures"`
+}
+
+// Health returns a snapshot of per-source ingestion health.
+func (e *Engine) Health() []SourceHealth {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]SourceHealth, 0, len(e.sources))
+	for _, src := range e.sources {
+		h := SourceHealth{Name: src.Name(), Enabled: sourceEnabled(src)}
+		if tracked, ok := e.health[src.Name()]; ok {
+			h.LastPollAt = tracked.LastPollAt
+			h.LastSuccessAt = tracked.LastSuccessAt
+			h.LastError = tracked.LastError
+			h.ConsecutiveFailures = tracked.ConsecutiveFailures
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
+func (e *Engine) trackHealth(name string, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.health == nil {
+		e.health = map[string]*SourceHealth{}
+	}
+	h, ok := e.health[name]
+	if !ok {
+		h = &SourceHealth{Name: name}
+		e.health[name] = h
+	}
+	h.LastPollAt = e.now()
+	if err != nil {
+		h.LastError = err.Error()
+		h.ConsecutiveFailures++
+	} else {
+		h.LastSuccessAt = e.now()
+		h.LastError = ""
+		h.ConsecutiveFailures = 0
+	}
 }
 
 // EngineOption customizes an Engine (functional options).
@@ -120,7 +171,7 @@ func NewEngine(opts ...EngineOption) *Engine {
 		jitter:      rand.Float64,
 		failures:    map[string]int{},
 		nextAllowed: map[string]time.Time{},
-		subscribers: map[chan Signal]struct{}{},
+		subscribers: map[chan Signal]*sync.Once{},
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -140,29 +191,45 @@ func (e *Engine) Subscribe(buffer int) (<-chan Signal, func()) {
 		buffer = 64
 	}
 	ch := make(chan Signal, buffer)
+	closeOnce := &sync.Once{}
 	e.subsMu.Lock()
-	e.subscribers[ch] = struct{}{}
+	e.subscribers[ch] = closeOnce
 	e.subsMu.Unlock()
-	var once sync.Once
 	unsubscribe := func() {
-		once.Do(func() {
-			e.subsMu.Lock()
-			delete(e.subscribers, ch)
-			close(ch)
-			e.subsMu.Unlock()
-		})
+		e.subsMu.Lock()
+		delete(e.subscribers, ch)
+		e.subsMu.Unlock()
+		// Shared Once with publish's lagged-disconnect: the channel is
+		// closed exactly once whichever path fires first.
+		closeOnce.Do(func() { close(ch) })
 	}
 	return ch, unsubscribe
 }
 
 func (e *Engine) publish(sig Signal) {
+	var lagged []chan Signal
 	e.subsMu.RLock()
-	defer e.subsMu.RUnlock()
 	for ch := range e.subscribers {
 		select {
 		case ch <- sig:
 		default:
-			e.logger.Warn("newspulse: subscriber too slow, dropping live event",
+			lagged = append(lagged, ch)
+		}
+	}
+	e.subsMu.RUnlock()
+	// A subscriber that cannot keep up is disconnected, never silently
+	// dropped (R07): its channel closes, the SSE handler ends, and the
+	// client reconnects with Last-Event-ID to replay what it missed.
+	for _, ch := range lagged {
+		e.subsMu.Lock()
+		closeOnce, ok := e.subscribers[ch]
+		if ok {
+			delete(e.subscribers, ch)
+		}
+		e.subsMu.Unlock()
+		if ok {
+			closeOnce.Do(func() { close(ch) })
+			e.logger.Warn("newspulse: slow subscriber disconnected for replay resync",
 				"signal_id", sig.ID)
 		}
 	}
@@ -238,6 +305,7 @@ func (e *Engine) pollSources(ctx context.Context, sources []Source) (inserted in
 				}
 			}
 			mu.Unlock()
+			e.trackHealth(src.Name(), fetchErr)
 			if fetchErr != nil {
 				e.recordFailure(src.Name(), fetchErr)
 			} else {
@@ -283,6 +351,12 @@ func (e *Engine) pollSource(ctx context.Context, src Source) (int, error) {
 			return inserted, fmt.Errorf("newspulse: dedupe check: %w", err)
 		}
 		if exists {
+			// Preserve this publisher's provenance (R14) without
+			// paying tagging cost for a known article.
+			_ = e.store.RecordSighting(ctx, sig.ContentHash, Provenance{
+				Source: sig.Source, SourceType: sig.SourceType,
+				URL: sig.URL, FetchedAt: sig.FetchedAt,
+			})
 			continue
 		}
 
@@ -318,20 +392,36 @@ func (e *Engine) pollSource(ctx context.Context, src Source) (int, error) {
 // Run polls immediately, then on the engine interval, until ctx is
 // cancelled. It returns ctx.Err() on shutdown.
 func (e *Engine) Run(ctx context.Context) error {
-	// Per-source schedule (F04): each source polls at its own configured
-	// interval, falling back to the engine interval. The loop wakes at
-	// the smallest interval (capped) and polls only due sources.
+	// Deadline scheduler (F04/R06): every source has an explicit next
+	// due time; the loop sleeps until the earliest deadline, so a wake
+	// can never precede a due time and skip a whole cycle.
 	nextDue := map[string]time.Time{}
-	pollDue := func() {
+	for _, src := range e.sources {
+		nextDue[src.Name()] = e.now()
+	}
+	for {
 		now := e.now()
 		var due []Source
+		var earliest time.Time
 		for _, src := range e.sources {
 			if !sourceEnabled(src) {
 				continue
 			}
-			if dueAt, ok := nextDue[src.Name()]; !ok || !now.Before(dueAt) {
+			dueAt := nextDue[src.Name()]
+			if !now.Before(dueAt) {
 				due = append(due, src)
-				nextDue[src.Name()] = now.Add(sourceInterval(src, e.interval))
+				// Advance from the deadline, not from now, so slow
+				// polls do not accumulate drift; if badly behind,
+				// resync to now+interval instead of bursting.
+				next := dueAt.Add(sourceInterval(src, e.interval))
+				if next.Before(now) {
+					next = now.Add(sourceInterval(src, e.interval))
+				}
+				nextDue[src.Name()] = next
+				dueAt = next
+			}
+			if earliest.IsZero() || dueAt.Before(earliest) {
+				earliest = dueAt
 			}
 		}
 		if len(due) > 0 {
@@ -346,28 +436,22 @@ func (e *Engine) Run(ctx context.Context) error {
 				e.logger.Info("newspulse: retention pruned signals", "count", n)
 			}
 		}
-	}
-	pollDue()
-	wake := e.interval
-	for _, src := range e.sources {
-		if d := sourceInterval(src, e.interval); d < wake {
-			wake = d
+		wait := time.Minute
+		if !earliest.IsZero() {
+			wait = time.Until(earliest)
+			if wait < 0 {
+				wait = 0
+			}
+			if wait > time.Minute {
+				wait = time.Minute
+			}
 		}
-	}
-	if wake > time.Minute {
-		wake = time.Minute
-	}
-	if wake <= 0 {
-		wake = time.Minute
-	}
-	ticker := time.NewTicker(wake)
-	defer ticker.Stop()
-	for {
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return ctx.Err()
-		case <-ticker.C:
-			pollDue()
+		case <-timer.C:
 		}
 	}
 }

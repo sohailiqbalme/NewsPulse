@@ -52,6 +52,37 @@ paths:
                   status:
                     type: string
                     example: ok
+  /readyz:
+    get:
+      tags: [system]
+      operationId: getReady
+      summary: Readiness probe with per-source ingestion health (no auth)
+      security: []
+      responses:
+        "200":
+          description: Store reachable; sources report last poll/success/failure
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, store, sources]
+                properties:
+                  status: { type: string, example: ready }
+                  store: { type: string, example: ok }
+                  sources:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, enabled, consecutive_failures]
+                      properties:
+                        name: { type: string }
+                        enabled: { type: boolean }
+                        last_poll_at: { type: string, format: date-time }
+                        last_success_at: { type: string, format: date-time }
+                        last_error: { type: string }
+                        consecutive_failures: { type: integer }
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/signals:
     get:
       tags: [signals]
@@ -146,6 +177,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
   /v1/signals/{id}:
     get:
       tags: [signals]
@@ -178,6 +211,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
   /v1/signals/stream:
     get:
       tags: [signals]
@@ -221,9 +256,13 @@ paths:
               example: |
                 id: sig_9f1a2b3c4d5e6f708192a3b4
                 event: signal.created
-                data: {"id":"sig_9f1a2b3c4d5e6f708192a3b4","source":"dawn_business","source_type":"news","source_homepage":"https://www.dawn.com/business","headline":"Systems Limited lays off employees amid restructuring","summary":"Short normalized excerpt","published_at":"2026-12-31T04:15:00Z","fetched_at":"2026-12-31T04:16:00Z","url":"https://example.com/article","content_hash":"sha256:9f1a2b3c4d5e6f708192a3b44d5e6f708192a3b44d5e6f708192a3b44d5e6f70","tags":["company:sys","layoffs","restructuring"],"entities":[{"kind":"company","name":"Systems Limited","ticker":"SYS","sector":"IT"}],"categories":["Business"]}
+                data: {"id":"sig_9f1a2b3c4d5e6f708192a3b4","source":"dawn_business","source_type":"news","source_homepage":"https://www.dawn.com/business","headline":"Systems Limited lays off employees amid restructuring","summary":"Short normalized excerpt","published_at":"2026-12-31T04:15:00Z","fetched_at":"2026-12-31T04:16:00Z","url":"https://example.com/article","content_hash":"sha256:9f1a2b3c4d5e6f708192a3b44d5e6f708192a3b44d5e6f708192a3b44d5e6f70","tags":["company:sys","layoffs","restructuring"],"entities":[{"kind":"company","name":"Systems Limited","ticker":"SYS","sector":"IT"}],"categories":["Business"],"published_at_estimated":false,"also_seen_in":[]}
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 components:
   securitySchemes:
     ApiKeyAuth:
@@ -283,6 +322,21 @@ components:
             $ref: "#/components/schemas/Error"
     NotFound:
       description: Signal not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    TooManyRequests:
+      description: Per-IP rate limit exceeded; retry after the Retry-After interval
+      headers:
+        Retry-After:
+          schema: { type: string }
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ServiceUnavailable:
+      description: Too many stream connections, or store unavailable (readyz)
       content:
         application/json:
           schema:

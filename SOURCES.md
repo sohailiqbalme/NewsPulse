@@ -68,7 +68,7 @@ explicitly forbids training crawlers; newspulse is not one).
 - **CNBC Finance** (`cnbc_finance`) — main source: https://www.cnbc.com/finance/
   Feed: https://www.cnbc.com/id/10000664/device/rss/rss.html · 30 items
 - **MarketWatch Top Stories** (`marketwatch_top`) — main source: https://www.marketwatch.com/
-  Feed: http://feeds.marketwatch.com/marketwatch/topstories/ · 10 items
+  Feed: https://feeds.content.dowjones.io/public/rss/mw_topstories · 10 items (HTTPS verified 2026-12-31 evening, R05; old http URL 301-redirects here)
   Evidence (31 Dec 2026): [Is the stock market open on New Year's Eve and New Year's Day?](https://www.marketwatch.com/story/is-the-stock-market-open-on-new-years-eve-and-new-years-day-8e83285c?mod=mw_rss_topstories)
 - **Investing.com Economy** (`investing_economy`) — main source: https://www.investing.com/news/economy-news
   Feed: https://www.investing.com/rss/news_14.rss · 10 items
@@ -80,7 +80,7 @@ explicitly forbids training crawlers; newspulse is not one).
   Feed: https://www.fxstreet.com/rss/news · 30 items · robots: feed path allowed
   Evidence (31 Dec 2026): [USD/JPY Price Forecast: Trades flat while entering into new year](https://www.fxstreet.com/news/usd-jpy-price-forecast-trades-flat-while-entering-into-new-year-202612310616)
 - **BBC Business** (`bbc_business`) — main source: https://www.bbc.com/business
-  Feed: http://feeds.bbci.co.uk/news/business/rss.xml · 49 items
+  Feed: https://feeds.bbci.co.uk/news/business/rss.xml · 49 items (HTTPS verified 2026-12-31 evening, R05)
   Evidence (31 Dec 2026): [Trump signs legislation to ban Chinese cars from US market](https://www.bbc.co.uk/news/articles/cr622xg3x9z9o?at_medium=RSS&at_campaign=rss)
 - **Guardian Business** (`guardian_business`) — main source: https://www.theguardian.com/business
   Feed: https://www.theguardian.com/business/rss · 19 items · strong layoffs/deals coverage
@@ -172,3 +172,17 @@ trend feeds, labelled as such — never presented as confirmed.
   Commodities + CNBC. **Moneycontrol** feed was stale (2024 items).
 - **PSX DPS announcements** — deliberately excluded (see README); opt-in
   custom adapter only, and PSX data needs a licence.
+
+## Official disclosure adapters
+
+- **SEC EDGAR** (`sec_edgar_example`, disabled in config) — official US
+  filings via EDGAR Atom. Enable per company CIK with an identifying
+  User-Agent (contact info required by SEC fair-access policy, max
+  10 requests/second). This is the supported route for official company
+  disclosures; there is no generic EDGAR firehose in the default config.
+- **PSX announcements / market data** — not scraped: PSX's legal notice
+  requires a licence for dissemination. A licensed PSX feed can be added
+  as a `type: official` source once Sohail holds that licence.
+- **SBP / SECP** — no working public RSS (probed 2026-12-31, SBP also
+  403s the identifying User-Agent). Their decisions arrive via news
+  publishers labelled `news`, never relabelled official.
